@@ -20,6 +20,12 @@ const frame = (tMs: number, over: Partial<SemanticFrame> = {}): SemanticFrame =>
   silence: 0.02, yamnetNovelty: 0.05, topClass: "Music", inferMs: 25, ...over,
 });
 
+/** M4.9.2 sustained-music entry: two clean music frames MUSIC_CONFIRM_MS (2000ms) apart. */
+const primeMusic = (c: ContentAnalyzer, tEnd: number): void => {
+  c.updateSemantic(frame(tEnd - 2000));
+  c.updateSemantic(frame(tEnd));
+};
+
 // ── chroma extraction / cosine novelty ──────────────────────────────────────
 
 test("extractChroma12: L1-normalised 12 bins, A4=440Hz peaks in bin 0, silence → zeros", () => {
@@ -118,6 +124,7 @@ test("shouldAllowBaselineDrop: ambient swells / breakdown bumps / speech rejecte
 test("vocal entry cooldown: high salience (≥0.70) bypasses to 2.5s, moderate waits without latching", () => {
   const c = new ContentAnalyzer();
   c.noteAutoTrigger(10000, false);
+  primeMusic(c, 13000); // M4.9.2: music entry confirms only after 2s of clean frames
   const hot = c.updateSemantic(frame(13000, { vocalChant: 0.85, topClass: "Singing" }));
   assert.ok(hot, "high-salience vocal entry 3s after a section must fire");
   assert.equal(hot.cueKind, "vocal-entry");
@@ -127,6 +134,7 @@ test("vocal entry cooldown: high salience (≥0.70) bypasses to 2.5s, moderate w
 
   const c2 = new ContentAnalyzer();
   c2.noteAutoTrigger(20000, false);
+  primeMusic(c2, 22000);
   assert.equal(
     c2.updateSemantic(frame(22000, { vocalChant: 0.58 })), null,
     "moderate entry inside the 4.5s cooldown does not fire",
@@ -144,6 +152,7 @@ test("vocal hysteresis: entry ≥0.55, exit <0.20 sustained 3s", () => {
   const c = new ContentAnalyzer();
   c.updateSample({ tMs: 500, raw: { low: 0.3, mid: 0.2, high: 0.1 }, density: 3, regularity: 0.5, novLow: 0.6, bpm: 128, cell: cell(2, 2) });
 
+  primeMusic(c, 1000);
   const entry = c.updateSemantic(frame(1000, { vocalChant: 0.6, topClass: "Singing" }));
   assert.ok(entry, "vocal entry cue");
   assert.equal(entry.cueKind, "vocal-entry");
@@ -166,6 +175,7 @@ test("vocal hysteresis: entry ≥0.55, exit <0.20 sustained 3s", () => {
 
 test("vocal exit shortcut: YAMNet novelty ≥0.38 exits before the 3s sustain", () => {
   const c = new ContentAnalyzer();
+  primeMusic(c, 1000);
   assert.ok(c.updateSemantic(frame(1000, { vocalChant: 0.6 })));
   assert.equal(c.updateSemantic(frame(3000, { vocalChant: 0.1 })), null, "novelty still low");
   const exit = c.updateSemantic(frame(5600, { vocalChant: 0.1, yamnetNovelty: 0.5 }));
@@ -178,6 +188,9 @@ test("vocal exit shortcut: YAMNet novelty ≥0.38 exits before the 3s sustain", 
 
 test("arrangement shift: YAMNet novelty fires with 4.5s cooldown; chroma drives it in updateSample", () => {
   const c = new ContentAnalyzer();
+  // primeMusic itself keeps yamnetNovelty at 0.05 and refreshes lastMusicSeenT, so the
+  // 4.5s cooldown / novelty assertions below are unaffected.
+  primeMusic(c, 1000);
   const first = c.updateSemantic(frame(1000, { yamnetNovelty: 0.5 }));
   assert.ok(first, "strong YAMNet novelty emits arrangement");
   assert.equal(first.cueKind, "arrangement");
@@ -323,6 +336,7 @@ test("M4.9 Music Gate: pure speech (music 0.001, Speech) suppresses vocal-entry 
 test("M4.9 Music Gate: music + vocal passes; an 8s hold keeps music alive between YAMNet frames", () => {
   const c = new ContentAnalyzer();
   c.updateSample({ tMs: 500, raw: { low: 0.3, mid: 0.2, high: 0.1 }, density: 3, regularity: 0.5, novLow: 0.6, bpm: 128, cell: cell(2, 2) });
+  primeMusic(c, 1000);
   const entry = c.updateSemantic(frame(1000, { vocalChant: 0.6, topClass: "Singing" }));
   assert.ok(entry, "music + vocal entry passes the gate");
   assert.equal(entry.cueKind, "vocal-entry");
@@ -381,7 +395,9 @@ test("M4.9 groove-pulse: one filler per PACE_GROOVE_MS window at slow / medium /
     c.noteAutoTrigger(0, false);
     const grooveMs = PACE_GROOVE_MS[pace];
     const pulses: ContentCue[] = [];
-    for (let t = 16; t <= grooveMs + 1000; t += 16) {
+    // t starts at 0 so musicPresentSince is anchored at the same clock as the trigger seed
+    // (M4.9.2: the filler now also requires a full continuous music run).
+    for (let t = 0; t <= grooveMs + 1000; t += 16) {
       const q = c.updateSample({ tMs: t, raw: grooveRaw, ...steadyGroove });
       if (q && q.cueKind === "groove-pulse") pulses.push(q);
     }
@@ -512,7 +528,8 @@ test("M4.9.1 swipe transition: talking drops musicPresent instantly and cancels 
     music: 0.02, electronic: 0.01, drums: 0.01, vocalChant: 0.02, speech: 0.02, topClass: "Silence",
   });
 
-  c.updateSemantic(musicFrame(0)); // first ready frame: wipe → 3-hop immediate confirm re-latches
+  primeMusic(c, 0); // M4.9.2: 2s clean-music entry before the first ready musicFrame
+  c.updateSemantic(musicFrame(0)); // first ready frame: wipe → sustained entry already confirmed
   assert.equal(c.isMusicPresent(), true);
   for (let t = 16; t <= 4200; t += 16) c.updateSample({ tMs: t, raw: musicRaw, ...groove });
   c.updateSemantic(musicFrame(4320));
@@ -541,10 +558,12 @@ test("M4.9.1 vocal over a real dance track: strong backing keeps vocal-entry liv
   const disco = {
     music: 0.65, electronic: 0.30, drums: 0.20, vocalChant: 0.78, speech: 0.45, topClass: "Singing",
   };
-  const entry = c.updateSemantic(frame(0, disco));
+  primeMusic(c, 0); // M4.9.2: hold gate opens from the clean music run, then survives via the 8s hold
+  c.updateSample({ tMs: 16, raw, ...groove }); // raw evidence present before the first YAMNet hop
+  const entry = c.updateSemantic(frame(16, disco));
   assert.ok(entry, "vocal-entry still fires on a sung dance track");
   assert.equal(entry.cueKind, "vocal-entry");
-  for (let t = 16; t <= 480; t += 16) c.updateSample({ tMs: t, raw, ...groove });
+  for (let t = 32; t <= 480; t += 16) c.updateSample({ tMs: t, raw, ...groove });
   c.updateSemantic(frame(480, disco));
   assert.equal(c.state().speechDominant, false);
   assert.equal(c.isMusicPresent(), true);
@@ -573,6 +592,143 @@ test("M4.9.1 breakdown blocked without music even after a groove reference was b
   }
   assert.equal(c.state().inBreakdown, false, "bass collapse detected but breakdown held");
   assert.equal(cues.filter((q) => q.cueKind === "breakdown").length, 0);
+});
+
+// ── M4.9.2 speech / room-noise / short-blip hardening ──────────────────────
+
+test("M4.9.2 multi-label Speech+Music: 'Speech' top class with high music posterior still holds", () => {
+  const c = new ContentAnalyzer();
+  const talk = { topClass: "Speech", music: 0.66, electronic: 0, drums: 0.10, vocalChant: 0.30, speech: 0.93 };
+  const raw: BandEnergy = { low: 0.35, mid: 0.25, high: 0.10 };
+  const p = { density: 2.0, regularity: 0.5, novLow: 0.6, bpm: 120 as number | null, cell: cell(2, 1) };
+  let cues = 0;
+  for (let t = 0; t <= 12000; t += 16) {
+    if (t % 480 === 0 && c.updateSemantic(frame(t, talk))) cues++;
+    if (c.updateSample({ tMs: t, raw, ...p })) cues++;
+  }
+  assert.equal(c.state().speechDominant, true, "bare musicProb 0.66 must NOT override speech");
+  assert.equal(c.isMusicPresent(), false);
+  assert.equal(cues, 0, "no cue path may fire under multi-label speech");
+});
+
+test("M4.9.2 mixed Music+heavy Speech: 'Music' top class with speech 0.66 holds every cue", () => {
+  const c = new ContentAnalyzer();
+  const reel = { topClass: "Music", music: 0.76, electronic: 0, drums: 0.10, vocalChant: 0.30, speech: 0.66 };
+  const raw: BandEnergy = { low: 0.35, mid: 0.25, high: 0.10 };
+  const p = { density: 2.0, regularity: 0.5, novLow: 0.6, bpm: 120 as number | null, cell: cell(2, 1) };
+  let cues = 0;
+  for (let t = 0; t <= 12000; t += 16) {
+    if (t % 480 === 0 && c.updateSemantic(frame(t, reel))) cues++;
+    if (c.updateSample({ tMs: t, raw, ...p })) cues++;
+  }
+  assert.equal(c.state().speechDominant, true, "speech 0.66 vs music 0.76 is still speech-dominant");
+  assert.equal(c.isMusicPresent(), false);
+  assert.equal(cues, 0);
+});
+
+test("M4.9.2 desk knock: bare Percussion drums (music 0.16) never open the music gate", () => {
+  const c = new ContentAnalyzer();
+  const knock = { topClass: "Percussion", music: 0.16, electronic: 0, drums: 0.80, vocalChant: 0.05, speech: 0.05 };
+  const raw: BandEnergy = { low: 0.30, mid: 0.30, high: 0.10 };
+  const p = { density: 2.0, regularity: 0.5, novLow: 0.6, bpm: 120 as number | null, cell: cell(2, 1) };
+  const seen: boolean[] = [];
+  for (let t = 0; t <= 6000; t += 16) {
+    if (t % 480 === 0) c.updateSemantic(frame(t, knock));
+    c.updateSample({ tMs: t, raw, ...p });
+    if (t === 2400 || t === 4800 || t === 6000) seen.push(c.isMusicPresent());
+  }
+  assert.deepEqual(seen, [false, false, false], "drums ≥0.25 without music ≥0.35 is not music evidence");
+});
+
+test("M4.9.2 short blip: 1s pure music after 30s silence never opens; groove filler waits a full run", () => {
+  const raw: BandEnergy = { low: 0.45, mid: 0.12, high: 0.04 };
+  const quiet = { density: 0.3, regularity: 0.1, novLow: 0.1, bpm: null as number | null, cell: cell(1, 1) };
+  const groove = { density: 2.0, regularity: 0.5, novLow: 0.5, bpm: 128 as number | null, cell: cell(1, 1) };
+  const silent = (t: number) => frame(t, {
+    music: 0, electronic: 0, drums: 0, vocalChant: 0, silence: 0.9, topClass: "Silence",
+  });
+
+  const c = new ContentAnalyzer();
+  let blipCues = 0;
+  let openedDuringBlip = false;
+  for (let t = 0; t <= 32000; t += 16) {
+    if (t % 480 === 0) {
+      const blip = t >= 30000 && t < 31000;
+      if (c.updateSemantic(blip ? frame(t, { music: 0.9, electronic: 0.1 }) : silent(t))) blipCues++;
+      if (blip && c.isMusicPresent()) openedDuringBlip = true;
+    }
+    if (c.updateSample({ tMs: t, raw, ...quiet })) blipCues++;
+  }
+  assert.equal(openedDuringBlip, false, "a 1.0s blip must not confirm 2s of sustained music");
+  assert.equal(c.isMusicPresent(), false);
+  assert.equal(blipCues, 0);
+
+  // Fresh analyzer: a stale trigger at t=0 plus a music run confirmed at ~2s must NOT let
+  // the filler fire at the old 12s clock — it needs PACE_GROOVE_MS of continuous music.
+  const g = new ContentAnalyzer();
+  g.noteAutoTrigger(0, false);
+  const pulses: number[] = [];
+  let musicOpenAt = -1;
+  for (let t = 0; t <= 47000; t += 16) {
+    if (t % 480 === 0) {
+      g.updateSemantic(t >= 32160 ? frame(t, { music: 0.9, electronic: 0.1 }) : silent(t));
+    }
+    const q = g.updateSample({ tMs: t, raw, ...groove });
+    if (g.isMusicPresent() && musicOpenAt < 0) musicOpenAt = t;
+    if (q && q.cueKind === "groove-pulse") pulses.push(t);
+  }
+  assert.ok(musicOpenAt >= 34000, `musicPresent opens 2s after the clean run starts (${musicOpenAt})`);
+  assert.equal(pulses.length, 1, `exactly one filler (${pulses.join(",")})`);
+  assert.ok(
+    pulses[0] >= musicOpenAt + PACE_GROOVE_MS.medium - 1500,
+    `filler waits a continuous music window, not the stale trigger clock (${pulses[0]} vs open ${musicOpenAt})`,
+  );
+});
+
+test("M4.9.2 room-noise hold cap: fan/silence holds 2s, a real breakdown still holds 8s", () => {
+  const p = { density: 1.0, regularity: 0.3, novLow: 0.2, bpm: null as number | null, cell: cell(1, 1) };
+
+  const fan = new ContentAnalyzer();
+  primeMusic(fan, 0);
+  const fanFrame = (t: number) => frame(t, {
+    music: 0.05, electronic: 0.02, drums: 0.02, vocalChant: 0.02, silence: 0.5, topClass: "Mechanical fan",
+  });
+  const fanSeen: Record<number, boolean> = {};
+  for (let t = 0; t <= 2480; t += 16) {
+    if (t > 0 && t % 480 === 0) fan.updateSemantic(fanFrame(t));
+    fan.updateSample({ tMs: t, raw: { low: 0.60, mid: 0.15, high: 0.05 }, ...p });
+    if (t === 1920 || t === 2320 || t === 2480) fanSeen[t] = fan.isMusicPresent();
+  }
+  assert.equal(fanSeen[1920], true, "room noise keeps the short 2s hold");
+  assert.equal(fanSeen[2320], true);
+  assert.equal(fanSeen[2480], false, "room noise hold capped at 2000ms from the last evidence");
+
+  const real = new ContentAnalyzer();
+  primeMusic(real, 0);
+  const bdFrame = (t: number) => frame(t, {
+    music: 0.05, electronic: 0.02, drums: 0.02, vocalChant: 0.02, silence: 0.05, topClass: "Music",
+  });
+  const bdSeen: Record<number, boolean> = {};
+  for (let t = 0; t <= 8500; t += 16) {
+    if (t > 0 && t % 480 === 0) real.updateSemantic(bdFrame(t));
+    real.updateSample({ tMs: t, raw: { low: 0.30, mid: 0.20, high: 0.10 }, ...p });
+    if (t === 1920 || t === 8320 || t === 8480) bdSeen[t] = real.isMusicPresent();
+  }
+  assert.equal(bdSeen[1920], true);
+  assert.equal(bdSeen[8320], true, "a real breakdown keeps the full 8s hold");
+  assert.equal(bdSeen[8480], false, "the 8s hold still expires");
+});
+
+test("M4.9.2 NaN safety: frame.speech NaN never leaks into speechProb", () => {
+  const c = new ContentAnalyzer();
+  c.updateSemantic(frame(1000, { speech: NaN }));
+  assert.equal(c.state().speechProb, 0);
+  assert.ok(Number.isFinite(c.state().speechProb));
+
+  const d = new ContentAnalyzer();
+  d.updateSemantic(frame(1000, { speech: NaN, topClass: "Speech", vocalChant: 0.8 }));
+  assert.ok(Number.isFinite(d.state().speechProb), "SPEECH_TOP_RE fallback stays finite");
+  assert.equal(d.state().speechProb, 0.8);
 });
 
 // ── decision-layer hooks ────────────────────────────────────────────────────

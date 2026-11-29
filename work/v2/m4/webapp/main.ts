@@ -103,6 +103,7 @@ const motorSummaryEl = document.getElementById("motor-summary")!;
 const motorListEl = document.getElementById("motor-list")!;
 const btnMotorArm = document.getElementById("btn-motor-arm") as HTMLButtonElement;
 const btnMotorToggle = document.getElementById("btn-motor-toggle") as HTMLButtonElement;
+const btnMotorSync = document.getElementById("btn-motor-sync") as HTMLButtonElement;
 
 // Phase 2 M4.6 Capture Bar elements
 const btnRec = document.getElementById("btn-rec") as HTMLButtonElement;
@@ -1490,6 +1491,18 @@ btnMotorToggle.onclick = () => {
   renderMotorPanel();
 };
 
+// Re-derive the Overlay layers, effect params and Dashboard channels from the current
+// composition (REST refresh in live mode, re-apply in mock mode).
+btnMotorSync.onclick = () => {
+  if (mockMode) {
+    if (composition !== null) applyComposition(composition);
+    logLine("Motor 同步參數（MOCK）— 已重掃 Overlay 層與特效參數");
+    return;
+  }
+  void refreshCompositionFromRest(0);
+  logLine("Motor 同步參數 — 重新從 Resolume 讀取 Overlay 層、特效同 Dashboard 參數");
+};
+
 // 20 Hz motor loop — the controller does the clamping, the strobe cap and the takeover
 // latch; this loop only feeds it the current audio context and ships the writes.
 window.setInterval(() => {
@@ -1787,7 +1800,9 @@ function buildGridDom(): void {
       };
       saveMappingToStorage(mappingConfig);
       logLine(`Layer ${r} role → ${nextRole}`);
-      buildGridDom();
+      // Re-derive motor channels/pool against the new role set instead of a bare repaint.
+      if (composition !== null) applyComposition(composition);
+      else buildGridDom();
     };
     rowHead.appendChild(nameSpan);
     rowHead.appendChild(roleBtn);

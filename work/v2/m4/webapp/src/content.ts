@@ -70,8 +70,11 @@ export const PACE_GROOVE_MS: Record<PaceMode, number> = { slow: 22000, medium: 1
 /** Section cooldown per pace; medium stays at the M4.7 4.5s so existing contracts hold. */
 export const PACE_COOLDOWN_MS: Record<PaceMode, number> = { slow: 7000, medium: 4500, fast: 2500 };
 
+const MUSIC_CONFIRM_MS = 2000;
 const MUSIC_HOLD_MS = 8000;
+const NOISE_HOLD_MS = 2000;
 const SPEECH_TOP_RE = /^(speech|child speech|conversation|narration|babbling|speech synthesizer|whispering|laughter|giggle|chuckle|chatter|hubbub)/i;
+const NOISE_TOP_RE = /^(silence|mechanical fan|inside, small room|white noise|microwave oven|air conditioning|mechanisms|hum|buzz|static)/i;
 const CLIP_EMA_MS = 3000;
 const CLIP_THRESHOLD = 0.25;
 const CLIP_DENSITY_FLOOR = 2.5;
@@ -221,8 +224,10 @@ export class ContentAnalyzer {
   pace: PaceMode = "medium";
 
   private sawFirstYamnet = false;
-  private musicConfirmStreak = 0;
+  private musicConfirmSince: number | null = null;
+  private musicPresentSince: number | null = null;
   private speechDominantSince: number | null = null;
+  private lastSilence = 0;
 
   private densityRef = 2.2;
   private rawHighFast = 0;
@@ -536,28 +541,27 @@ export class ContentAnalyzer {
     this.yamnetInferMs = frame.inferMs;
     this.topClass = frame.topClass;
     this.refreshShiftScore();
-    this.speechProb = typeof frame.speech === "number"
+    this.speechProb = typeof frame.speech === "number" && Number.isFinite(frame.speech)
       ? frame.speech
       : SPEECH_TOP_RE.test(frame.topClass) ? Math.max(frame.vocalChant, 0.65) : 0;
+    this.lastSilence = Number.isFinite(frame.silence) ? frame.silence : 0;
     // First ready YAMNet frame: wipe any music latch accumulated from raw-only startup
     // (mic open before the WASM model warms up would otherwise hold cues for 8s).
     if (frame.ready && !this.sawFirstYamnet) {
       this.sawFirstYamnet = true;
       this.lastMusicSeenT = -1e9;
       this.musicPresent = false;
-      this.musicConfirmStreak = 0;
+      this.musicConfirmSince = null;
+      this.musicPresentSince = null;
     }
     this.speechDominant = this.evaluateSpeechDominant();
-    // 3-hop music confirmation (only on semantic hops — 16ms samples must not inflate it).
-    if (!frame.ready || this.speechDominant) {
-      this.musicConfirmStreak = 0;
-    } else if (this.musicProb >= 0.55 || this.electronic >= 0.30 || this.lastDrums >= 0.30) {
-      this.musicConfirmStreak = 3;
-    } else if ((this.musicProb >= 0.30 || this.electronic >= 0.15 || this.lastDrums >= 0.18) && this.speechProb < 0.30) {
-      this.musicConfirmStreak = Math.min(3, this.musicConfirmStreak + 1);
-    } else {
-      this.musicConfirmStreak = 0;
-    }
+    // M4.9.2: sustained-music entry — 2s of continuous clean music frames. Time-based and
+    // updated ONLY on semantic hops so the 16ms sample loop can never inflate the streak.
+    const cleanMusicEntry = frame.ready && !this.speechDominant && this.speechProb < 0.25 &&
+      (this.musicProb >= 0.45 || this.electronic >= 0.22 ||
+        (this.lastDrums >= 0.25 && this.musicProb >= 0.35));
+    if (cleanMusicEntry) this.musicConfirmSince ??= frame.tMs;
+    else this.musicConfirmSince = null;
     if (this.speechDominant) {
       this.speechDominantSince ??= frame.tMs;
       if (frame.tMs - this.speechDominantSince >= 1000) this.lastMusicSeenT = -1e9;
@@ -622,8 +626,10 @@ export class ContentAnalyzer {
     this.speechProb = 0;
     this.speechDominant = false;
     this.sawFirstYamnet = false;
-    this.musicConfirmStreak = 0;
+    this.musicConfirmSince = null;
+    this.musicPresentSince = null;
     this.speechDominantSince = null;
+    this.lastSilence = 0;
     this.lowClipping = false;
     this.clipFrac = 0;
     this.densityRef = 2.2;
@@ -696,12 +702,14 @@ export class ContentAnalyzer {
    * pulse (novLow spike or dense HIGH onsets) when the tempo sits in 70..170 BPM.
    */
   private maybeGroovePulse(params: SampleParams, tMs: number): ContentCue | null {
-    if (!this.musicPresent || this.speechDominant) return null;
+    if (!this.musicPresent || this.speechDominant || this.musicPresentSince === null) return null;
     // The first auto cue of a track must come from real detection — the filler never
     // pre-empts it, so it also never steals that event's cooldown.
     if (this.lastAutoTriggerT <= -1e8) return null;
     const grooveMs = PACE_GROOVE_MS[this.pace];
-    const since = tMs - this.lastAutoTriggerT;
+    // M4.9.2: the filler needs BOTH the trigger window and a full continuous music run —
+    // a 2s clean entry seconds after Start must not fire at a stale lastAutoTriggerT.
+    const since = Math.min(tMs - this.lastAutoTriggerT, tMs - this.musicPresentSince);
     if (since < grooveMs - GROOVE_BEAT_SNAP_MS) return null;
     if (!this.canAutoTrigger(tMs, false)) return null;
     const nearBeat = params.bpm !== null && params.bpm >= 70 && params.bpm <= 170 &&
@@ -713,13 +721,16 @@ export class ContentAnalyzer {
     }, [0.42, 0.42, 0.42, 0, 0, 0, 0, 0, 0], false);
   }
 
-  /** Music evidence for the 8s hold gate (YAMNet posteriors + clipped sub-bass fallback). */
-  private hasMusicEvidence(): boolean {
+  /** Music evidence for the hold gate (YAMNet posteriors + clipped sub-bass fallback).
+   *  M4.9.2: entry needs MUSIC_CONFIRM_MS of continuous clean frames; sustain needs a
+   *  low speech posterior so a labelled music bed under talking never re-latches. */
+  private hasMusicEvidence(tMs: number): boolean {
     if (this.yamnetReady) {
       if (this.isClippedClubPa()) return true;
       if (this.speechDominant) return false;
-      if (!this.musicPresent) return this.musicConfirmStreak >= 3;
-      return this.musicProb >= 0.22 || this.electronic >= 0.12 || this.lastDrums >= 0.14;
+      if (!this.musicPresent) return this.musicConfirmSince !== null && tMs - this.musicConfirmSince >= MUSIC_CONFIRM_MS;
+      return this.speechProb < 0.40 &&
+        (this.musicProb >= 0.25 || this.electronic >= 0.12 || (this.lastDrums >= 0.20 && this.musicProb >= 0.20));
     }
     return this.isClippedClubPa() ||
       (this.lastRawTotal >= 0.40 && this.lastDensity >= 1.5) ||
@@ -733,28 +744,48 @@ export class ContentAnalyzer {
       (this.highOnsetDensity >= 1.2 || this.midOnsetDensity >= 1.2 || this.lastDensity >= 1.2);
   }
 
-  /** M4.9.1: spoken voice dominates only when no strong music backing is present. */
+  /** M4.9.1/2: spoken voice dominates only when no strong club backing is present.
+   *  M4.9.2: bare musicProb or bare drums no longer count as backing — a Music-labelled
+   *  Instagram Reel with loud speech posteriors must still hold. */
   private evaluateSpeechDominant(): boolean {
     if (!this.yamnetReady || this.isClippedClubPa()) return false;
-    const strongMusicBacking = this.musicProb >= 0.50 || this.electronic >= 0.22 || this.lastDrums >= 0.22;
-    return !strongMusicBacking && (
-      (SPEECH_TOP_RE.test(this.topClass) && this.musicProb < 0.45) ||
-      (this.speechProb >= 0.38 && this.speechProb >= this.musicProb * 1.15)
+    const strongClubBacking = this.electronic >= 0.22 || (this.lastDrums >= 0.22 && this.musicProb >= 0.35);
+    return !strongClubBacking && (
+      SPEECH_TOP_RE.test(this.topClass) ||
+      (this.speechProb >= 0.45 && this.speechProb >= this.musicProb * 0.75) ||
+      (this.speechProb >= 0.35 && this.speechProb >= this.musicProb * 1.15)
     );
   }
 
   private refreshMusicGate(tMs: number): void {
+    const prevPresent = this.musicPresent;
     this.speechDominant = this.evaluateSpeechDominant();
     if (this.yamnetReady && this.speechDominant && !this.isClippedClubPa()) {
       this.musicPresent = false;
+      this.musicPresentSince = null;
       return;
     }
-    if (this.hasMusicEvidence()) {
+    if (this.hasMusicEvidence(tMs)) {
       this.lastMusicSeenT = tMs;
       this.musicPresent = true;
+      if (!prevPresent) this.musicPresentSince = tMs;
       return;
     }
-    this.musicPresent = tMs - this.lastMusicSeenT <= MUSIC_HOLD_MS && this.lastRawTotal >= 0.20;
+    // M4.9.2: a quiet room (fan / hum / silence) gets a 2s hold so a short blip or a
+    // stray percussive knock cannot keep the decks rotating; real breakdowns keep the 8s.
+    const isRoomNoise = this.yamnetReady && !this.isClippedClubPa() &&
+      this.musicProb < 0.20 && this.electronic < 0.10 &&
+      (this.lastSilence >= 0.45 || NOISE_TOP_RE.test(this.topClass));
+    const holdCap = isRoomNoise ? NOISE_HOLD_MS : MUSIC_HOLD_MS;
+    this.musicPresent = tMs - this.lastMusicSeenT <= holdCap && this.lastRawTotal >= 0.20;
+    if (!this.musicPresent) {
+      this.musicPresentSince = null;
+      // Keep the entry clock alive while music has never opened — the 16ms tick must not
+      // wipe a clean 2s confirmation that updateSemantic is still building.
+      if (prevPresent) this.musicConfirmSince = null;
+    } else if (!prevPresent) {
+      this.musicPresentSince = tMs;
+    }
   }
 
   private addChromaFrame(tMs: number, chroma: number[]): void {

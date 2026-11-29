@@ -189,6 +189,14 @@ test("C1 contract: chroma samples + semantic frames populate state.content; rese
   assert.equal(st0.content.yamnetReady, false);
   assert.equal(st0.content.lastCue, null);
 
+  // M4.9.2: sustained-music entry — one clean music frame 2s before the vocal frame.
+  send({
+    type: "semantic",
+    frame: {
+      tMs: -1700, ready: true, music: 0.85, electronic: 0.05, vocalChant: 0.05, drums: 0.1,
+      silence: 0.02, yamnetNovelty: 0.1, topClass: "Music", inferMs: 25,
+    },
+  });
   const decisionsBefore = msgsOf("decision").length;
   send({
     type: "semantic",
@@ -251,6 +259,11 @@ test("M4.9 softGrace: auto cue inside the operator window posts a hold, then AUT
     send({ type: "reset" });
     send({ type: "auto", tMs: 0 });
     for (let i = 0; i < 8; i++) send({ type: "sample", tMs: 100 + i * 16, bands, raw: bands });
+    // M4.9.2: 2s of clean music before the vocal frame so the hold gate is open at t=300.
+    send({
+      type: "semantic",
+      frame: { ...entryFrame(-1700), vocalChant: 0.05, topClass: "Music" },
+    });
   };
   type DecPost = { decision: { kind: string; reason: string; cell: unknown } };
   const decisionsSince = (start: number): DecPost[] =>
