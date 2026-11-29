@@ -176,13 +176,14 @@ function loadClassMap(csvPath) {
   const header = rows[0];
   if (header[0] !== "index" || header[2] !== "display_name") throw new Error("unexpected CSV header");
   const classes = rows.slice(1).map((r) => ({ index: parseInt(r[0], 10), name: r[2] }));
-  const groups = { music: [], drums: [], electronic: [], vocalChant: [], silence: [] };
+  const groups = { music: [], drums: [], electronic: [], vocalChant: [], silence: [], speech: [] };
   const byName = new Map(classes.map((c) => [c.name.toLowerCase(), c.index]));
   for (const c of classes) {
     const n = c.name.toLowerCase();
     if (n === "music" || n.includes("music")) groups.music.push(c.index);
     if (/(drum|cymbal|percussion|hi-hat)/.test(n)) groups.drums.push(c.index);
     if (/(speech|singing|vocal|\brap(ping)?\b|choir|chant|mantra)/.test(n)) groups.vocalChant.push(c.index);
+    if (/(^speech$|^child speech|^conversation$|^narration|^babbling$|^speech synthesizer$|^whispering$|^laughter$|^giggle|^chuckle|^chatter$|^hubbub)/.test(n)) { groups.speech.push(c.index); }
     if (["silence", "noise", "environmental noise", "quiet"].includes(n)) groups.silence.push(c.index);
   }
   const bassSpec = ["synthesizer", "electronic music", "techno", "house music", "trance music", "dubstep", "bass guitar", "electronic dance music"];
@@ -241,6 +242,7 @@ async function runYamnetFrames(x16k, session, classes, groups) {
       vocalChant: groupMax(scores, groups.vocalChant),
       drums: groupMax(scores, groups.drums),
       silence: groupMax(scores, groups.silence),
+      speech: groupMax(scores, groups.speech),
       yamnetNovelty: nov,
       topClass: classes[mi].name,
       inferMs,

@@ -75,15 +75,15 @@ function parseCsv(text: string): string[][] {
   return rows;
 }
 
-function loadClassMap(csv: string): { rows: ClassRow[]; groups: { music: number[]; drums: number[]; electronic: number[]; vocalChant: number[]; silence: number[] } } {
+function loadClassMap(csv: string): { rows: ClassRow[]; groups: { music: number[]; drums: number[]; electronic: number[]; vocalChant: number[]; silence: number[]; speech: number[] } } {
   const parsed = parseCsv(csv);
   const header = parsed[0];
   if (header[0] !== "index" || header[2] !== "display_name") {
     throw new Error("unexpected CSV header: " + header.join(","));
   }
   const rows: ClassRow[] = [];
-  const groups: { music: number[]; drums: number[]; electronic: number[]; vocalChant: number[]; silence: number[] } = {
-    music: [], drums: [], electronic: [], vocalChant: [], silence: [],
+  const groups: { music: number[]; drums: number[]; electronic: number[]; vocalChant: number[]; silence: number[]; speech: number[] } = {
+    music: [], drums: [], electronic: [], vocalChant: [], silence: [], speech: [],
   };
   const byName = new Map<string, number>();
   for (let r = 1; r < parsed.length; r++) {
@@ -100,6 +100,7 @@ function loadClassMap(csv: string): { rows: ClassRow[]; groups: { music: number[
     if (n === "music" || n.includes("music")) groups.music.push(c.index);
     if (/(drum|cymbal|percussion|hi-hat)/.test(n)) groups.drums.push(c.index);
     if (/(speech|singing|vocal|\brap(ping)?\b|choir|chant|mantra)/.test(n)) groups.vocalChant.push(c.index);
+    if (/(^speech$|^child speech|^conversation$|^narration|^babbling$|^speech synthesizer$|^whispering$|^laughter$|^giggle|^chuckle|^chatter$|^hubbub)/.test(n)) { groups.speech.push(c.index); }
     if (["silence", "noise", "environmental noise", "quiet"].includes(n)) groups.silence.push(c.index);
   }
   // exact-name spec from the POC (matched set only)
@@ -143,7 +144,7 @@ async function initSession(): Promise<void> {
     const { rows, groups } = loadClassMap(await csvRes.text());
     if (rows.length !== NUM_CLASSES) throw new Error(`class map rows ${rows.length} != ${NUM_CLASSES}`);
     classNames = rows.map((r) => r.name);
-    classIdx = [groups.music, groups.electronic, groups.vocalChant, groups.drums, groups.silence]
+    classIdx = [groups.music, groups.electronic, groups.vocalChant, groups.drums, groups.silence, groups.speech]
       .map((g) => (g.length > 0 ? g : [-1])); // -1 sentinel keeps groupMax total-safe
 
     session = await ort.InferenceSession.create("/models/yamnet.onnx", { executionProviders: ["wasm"] });
@@ -194,6 +195,7 @@ async function pump(): Promise<void> {
         vocalChant: groupMax(scores, classIdx[2]),
         drums: groupMax(scores, classIdx[3]),
         silence: groupMax(scores, classIdx[4]),
+        speech: groupMax(scores, classIdx[5]),
         yamnetNovelty: pushEmb(emb),
         topClass: argmaxClass(scores),
         inferMs,
@@ -202,7 +204,7 @@ async function pump(): Promise<void> {
     } catch (err) {
       // one failed hop must not kill the worker: report an unready frame and keep going
       const frame: SemanticFrame = {
-        tMs, ready: false, music: 0, electronic: 0, vocalChant: 0, drums: 0, silence: 0,
+        tMs, ready: false, music: 0, electronic: 0, vocalChant: 0, drums: 0, silence: 0, speech: 0,
         yamnetNovelty: 0, topClass: `error: ${String((err as Error).message ?? err)}`, inferMs: performance.now() - ti,
       };
       post({ kind: "semantic", frame });

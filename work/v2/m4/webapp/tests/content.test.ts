@@ -428,6 +428,153 @@ test("M4.9 pace survives reset (Start/Recalibrate must not erase the operator's 
   assert.equal(c.state().clipFrac, 0);
 });
 
+// ── M4.9.1 speech / Instagram Reels false-trigger hotfix ────────────────────
+
+test("M4.9.1 startup latch wipe: raw-only music dies on the first ready Speech frame", () => {
+  const c = new ContentAnalyzer();
+  const raw: BandEnergy = { low: 0.35, mid: 0.25, high: 0.15 }; // total 0.75, density 2/s
+  for (let t = 0; t <= 1000; t += 16) {
+    c.updateSample({ tMs: t, raw, density: 2.0, regularity: 0.5, novLow: 0.4, bpm: 120, cell: cell(1, 1) });
+  }
+  assert.equal(c.isMusicPresent(), true, "legacy raw gate latches before YAMNet is ready");
+
+  const firstSpeech = c.updateSemantic(frame(1000, {
+    music: 0.05, electronic: 0.02, drums: 0.03, vocalChant: 0.85, speech: 0.85, topClass: "Speech",
+  }));
+  assert.equal(firstSpeech, null, "vocal-entry must not fire on the first Speech frame");
+  assert.equal(c.state().vocalActive, false);
+  assert.equal(c.state().speechDominant, true);
+  assert.equal(c.isMusicPresent(), false, "startup raw-only latch wiped");
+});
+
+test("M4.9.1 IG talking over faint BGM: every cue path holds", () => {
+  const c = new ContentAnalyzer();
+  const talk = { music: 0.28, electronic: 0.05, drums: 0.08, vocalChant: 0.75, speech: 0.72, topClass: "Speech" };
+  const talkRaw: BandEnergy = { low: 0.42, mid: 0.30, high: 0.10 };
+  const quiet = { density: 2.2, regularity: 0.5, novLow: 0.6, bpm: 120 as number | null, cell: cell(2, 1) };
+  const cues: ContentCue[] = [];
+  let lastSem = -480;
+  for (let t = 0; t <= 12000; t += 16) {
+    if (t - lastSem >= 480) {
+      lastSem = t;
+      const q = c.updateSemantic(frame(t, talk));
+      if (q) cues.push(q);
+    }
+    const q = c.updateSample({ tMs: t, raw: talkRaw, ...quiet });
+    if (q) cues.push(q);
+  }
+  const counts = new Map<string, number>();
+  for (const q of cues) counts.set(q.cueKind, (counts.get(q.cueKind) ?? 0) + 1);
+  for (const kind of ["vocal-entry", "breakdown", "hihat-lift", "groove-pulse", "arrangement"]) {
+    assert.equal(counts.get(kind) ?? 0, 0, `${kind} must hold under speech`);
+  }
+  assert.equal(c.state().vocalActive, false);
+  assert.equal(c.state().musicPresent, false);
+  assert.equal(c.shouldAllowBaselineDrop({ low: 0.55, mid: 0.35, high: 0.15 }, 3.0, 12000), false);
+});
+
+test("M4.9.1 3-hop confirm: one weak music hop inside speech never latches the 8s hold", () => {
+  const c = new ContentAnalyzer();
+  const raw: BandEnergy = { low: 0.30, mid: 0.22, high: 0.08 };
+  const p = { density: 1.6, regularity: 0.4, novLow: 0.4, bpm: null as number | null, cell: cell(1, 1) };
+  const speechFrame = (t: number) => frame(t, {
+    music: 0.10, electronic: 0.04, drums: 0.05, vocalChant: 0.70, speech: 0.85, topClass: "Speech",
+  });
+  const hopFrame = (t: number) => frame(t, {
+    music: 0.34, electronic: 0.05, drums: 0.05, vocalChant: 0.25, speech: 0.25, topClass: "Music",
+  });
+  c.updateSemantic(speechFrame(0)); // first ready frame wipes the raw-only latch, speech dominates
+  for (let t = 16; t <= 2000; t += 16) c.updateSample({ tMs: t, raw, ...p });
+  assert.equal(c.isMusicPresent(), false);
+
+  const hopCue = c.updateSemantic(hopFrame(2000)); // one weak hop → streak 1/3 only
+  assert.equal(hopCue, null);
+  assert.equal(c.isMusicPresent(), false, "single hop must not latch");
+  for (let t = 2016; t <= 12000; t += 480) {
+    c.updateSemantic(speechFrame(t));
+    c.updateSample({ tMs: t + 16, raw, ...p });
+  }
+  assert.equal(c.isMusicPresent(), false, "back to speech: streak reset, no 8s latch");
+  assert.equal(c.state().speechDominant, true);
+});
+
+test("M4.9.1 swipe transition: talking drops musicPresent instantly and cancels the 8s latch", () => {
+  const c = new ContentAnalyzer();
+  const musicRaw: BandEnergy = { low: 0.55, mid: 0.20, high: 0.10 };
+  const groove = { density: 3.0, regularity: 0.6, novLow: 0.5, bpm: 128 as number | null, cell: cell(1, 1) };
+  const musicFrame = (t: number) => frame(t, {
+    music: 0.85, electronic: 0.10, drums: 0.15, vocalChant: 0.20, speech: 0.05, topClass: "Electronic music",
+  });
+  const talkFrame = (t: number) => frame(t, {
+    music: 0.15, electronic: 0.04, drums: 0.05, vocalChant: 0.78, speech: 0.80, topClass: "Speech",
+  });
+  const silentFrame = (t: number) => frame(t, {
+    music: 0.02, electronic: 0.01, drums: 0.01, vocalChant: 0.02, speech: 0.02, topClass: "Silence",
+  });
+
+  c.updateSemantic(musicFrame(0)); // first ready frame: wipe → 3-hop immediate confirm re-latches
+  assert.equal(c.isMusicPresent(), true);
+  for (let t = 16; t <= 4200; t += 16) c.updateSample({ tMs: t, raw: musicRaw, ...groove });
+  c.updateSemantic(musicFrame(4320));
+  assert.equal(c.isMusicPresent(), true, "music still latched before the swipe");
+
+  c.updateSemantic(talkFrame(5000));
+  assert.equal(c.isMusicPresent(), false, "first talking frame drops the music latch immediately");
+  assert.equal(c.state().speechDominant, true);
+
+  const talkRaw: BandEnergy = { low: 0.25, mid: 0.25, high: 0.10 };
+  for (let t = 5000; t <= 6320; t += 16) c.updateSample({ tMs: t, raw: talkRaw, ...groove });
+  c.updateSemantic(talkFrame(6320)); // ≥1s of talking re-arms lastMusicSeenT to -1e9
+  assert.equal(c.isMusicPresent(), false);
+
+  for (let t = 6320; t <= 14000; t += 480) {
+    c.updateSemantic(silentFrame(t));
+    c.updateSample({ tMs: t + 16, raw: { low: 0.02, mid: 0.02, high: 0.01 }, density: 0.3, regularity: 0.1, novLow: 0.1, bpm: null, cell: cell(1, 1) });
+  }
+  assert.equal(c.isMusicPresent(), false, "pausing into silence stays held — 8s latch cancelled");
+});
+
+test("M4.9.1 vocal over a real dance track: strong backing keeps vocal-entry live", () => {
+  const c = new ContentAnalyzer();
+  const raw: BandEnergy = { low: 0.55, mid: 0.22, high: 0.12 };
+  const groove = { density: 3.0, regularity: 0.6, novLow: 0.5, bpm: 124 as number | null, cell: cell(1, 1) };
+  const disco = {
+    music: 0.65, electronic: 0.30, drums: 0.20, vocalChant: 0.78, speech: 0.45, topClass: "Singing",
+  };
+  const entry = c.updateSemantic(frame(0, disco));
+  assert.ok(entry, "vocal-entry still fires on a sung dance track");
+  assert.equal(entry.cueKind, "vocal-entry");
+  for (let t = 16; t <= 480; t += 16) c.updateSample({ tMs: t, raw, ...groove });
+  c.updateSemantic(frame(480, disco));
+  assert.equal(c.state().speechDominant, false);
+  assert.equal(c.isMusicPresent(), true);
+});
+
+test("M4.9.1 breakdown blocked without music even after a groove reference was built", () => {
+  const c = new ContentAnalyzer();
+  const grooveRaw: BandEnergy = { low: 0.60, mid: 0.20, high: 0.10 };
+  const groove = { density: 3.5, regularity: 0.6, novLow: 0.5, bpm: 128 as number | null, cell: cell(1, 1) };
+  const cues: ContentCue[] = [];
+  c.updateSemantic(frame(0, { music: 0.85, topClass: "Music" }));
+  for (let t = 0; t <= 8000; t += 16) {
+    const q = c.updateSample({ tMs: t, raw: grooveRaw, ...groove });
+    if (q) cues.push(q);
+  }
+  assert.equal(c.isMusicPresent(), true, "groove reference built while music was present");
+
+  c.updateSemantic(frame(8000, { music: 0.15, vocalChant: 0.70, speech: 0.80, topClass: "Speech" }));
+  assert.equal(c.isMusicPresent(), false, "speech dropped the gate");
+  for (let t = 8016; t <= 9000; t += 16) {
+    const q = c.updateSample({
+      tMs: t, raw: { low: 0.05, mid: 0.15, high: 0.08 }, density: 1.2,
+      regularity: 0.3, novLow: 0.4, bpm: 128, cell: cell(2, 1),
+    });
+    if (q) cues.push(q);
+  }
+  assert.equal(c.state().inBreakdown, false, "bass collapse detected but breakdown held");
+  assert.equal(cues.filter((q) => q.cueKind === "breakdown").length, 0);
+});
+
 // ── decision-layer hooks ────────────────────────────────────────────────────
 
 const bands: BandEnergy = { low: 0.6, mid: 0.25, high: 0.25 };

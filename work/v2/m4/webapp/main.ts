@@ -594,9 +594,10 @@ function renderC1Strip(): void {
     const ms = sem ? `${sem.inferMs.toFixed(1)}ms` : "—";
     const music = sem ? sem.music.toFixed(2) : "—";
     const vocal = sem ? sem.vocalChant.toFixed(2) : "—";
+    const speech = sem?.speech !== undefined ? sem.speech.toFixed(2) : "—";
     const harmony = lastContent ? lastContent.chromaNovelty.toFixed(2) : "—";
     const semanticNov = lastContent ? lastContent.yamnetNovelty.toFixed(2) : "—";
-    let text = `C1 語義: YAMNet WASM (0 MB VRAM · ${ms}) · 和聲 ${harmony} · 語義 ${semanticNov} · Music ${music} · Vocal ${vocal}`;
+    let text = `C1 語義: YAMNet WASM (0 MB VRAM · ${ms}) · 和聲 ${harmony} · 語義 ${semanticNov} · Music ${music} · Vocal ${vocal} · Speech ${speech} (${sem?.topClass || "—"})`;
     const tags: string[] = [];
     if (lastContent?.inBreakdown) tags.push("BREAKDOWN");
     if (lastContent?.hiHatActive) tags.push("HI-HAT");
@@ -621,7 +622,7 @@ function renderC1Tags(): void {
   if (lastContent) {
     chips.push(lastContent.musicPresent
       ? { text: "音樂中", cls: "c1-chip music" }
-      : { text: "靜音/人聲 HOLD", cls: "c1-chip silence" });
+      : { text: lastContent.speechDominant ? "人聲 HOLD" : "靜音/人聲 HOLD", cls: "c1-chip silence" });
     if (lastContent.inBreakdown) chips.push({ text: "BREAKDOWN", cls: "c1-chip" });
     if (lastContent.hiHatActive) chips.push({ text: "HI-HAT", cls: "c1-chip" });
     if (lastContent.vocalActive) chips.push({ text: "VOCAL", cls: "c1-chip" });

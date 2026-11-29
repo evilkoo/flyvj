@@ -27,6 +27,8 @@ export interface SemanticFrame {
   vocalChant: number;
   drums: number;
   silence: number;
+  /** M4.9.1: spoken-voice group posterior (optional for older workers / replays). */
+  speech?: number;
   yamnetNovelty: number;
   topClass: string;
   inferMs: number;
@@ -51,6 +53,10 @@ export interface ContentState {
   effectiveDensity: number;
   /** M4.9: Music Gate verdict (post-show speech must hold every auto cue). */
   musicPresent: boolean;
+  /** M4.9.1: spoken-voice posterior actually used by the gate. */
+  speechProb: number;
+  /** M4.9.1: speech dominates and no strong music backing → hold every cue. */
+  speechDominant: boolean;
   /** M4.9: raw.low ≥ 0.99 for ≥25% of the last 3s → the sub-bass is clipping. */
   lowClipping: boolean;
   clipFrac: number;
@@ -65,6 +71,7 @@ export const PACE_GROOVE_MS: Record<PaceMode, number> = { slow: 22000, medium: 1
 export const PACE_COOLDOWN_MS: Record<PaceMode, number> = { slow: 7000, medium: 4500, fast: 2500 };
 
 const MUSIC_HOLD_MS = 8000;
+const SPEECH_TOP_RE = /^(speech|child speech|conversation|narration|babbling|speech synthesizer|whispering|laughter|giggle|chuckle|chatter|hubbub)/i;
 const CLIP_EMA_MS = 3000;
 const CLIP_THRESHOLD = 0.25;
 const CLIP_DENSITY_FLOOR = 2.5;
@@ -207,9 +214,15 @@ export class ContentAnalyzer {
   hiHatActive = false;
   effectiveDensity = 0;
   musicPresent = false;
+  speechProb = 0;
+  speechDominant = false;
   lowClipping = false;
   clipFrac = 0;
   pace: PaceMode = "medium";
+
+  private sawFirstYamnet = false;
+  private musicConfirmStreak = 0;
+  private speechDominantSince: number | null = null;
 
   private densityRef = 2.2;
   private rawHighFast = 0;
@@ -272,6 +285,8 @@ export class ContentAnalyzer {
       hiHatActive: this.hiHatActive,
       effectiveDensity: this.effectiveDensity,
       musicPresent: this.musicPresent,
+      speechProb: this.speechProb,
+      speechDominant: this.speechDominant,
       lowClipping: this.lowClipping,
       clipFrac: this.clipFrac,
       pace: this.pace,
@@ -308,10 +323,15 @@ export class ContentAnalyzer {
   shouldAllowBaselineDrop(raw: BandEnergy | undefined, density: number, tMs: number): boolean {
     void tMs;
     if (!raw) return true;
-    if (!this.musicPresent) return false;
+    if (!this.musicPresent || this.speechDominant) return false;
     if (density < 1.3 && raw.low + raw.mid + raw.high < 0.85) return false;
     if (this.grooveLowRef >= 0.45 && raw.low < 0.74 * this.grooveLowRef) return false;
-    if (this.yamnetReady && this.musicProb < 0.22 && this.vocalChant < 0.30) return false;
+    if (
+      this.yamnetReady &&
+      !this.isClippedClubPa() &&
+      this.musicProb < 0.22 && this.electronic < 0.12 && this.lastDrums < 0.14 &&
+      (this.speechDominant || this.vocalChant < 0.30)
+    ) return false;
     return true;
   }
 
@@ -367,7 +387,8 @@ export class ContentAnalyzer {
           this.antiDropSince = null;
         }
         this.antiDropActive = lowDropped;
-        if (lowDropped && this.antiDropSince !== null && tMs - this.antiDropSince >= 220 && !this.inBreakdown) {
+        if (lowDropped && this.antiDropSince !== null && tMs - this.antiDropSince >= 220 && !this.inBreakdown &&
+            this.musicPresent && !this.speechDominant) {
           this.inBreakdown = true;
           this.breakdownSince = tMs;
           if (this.canAutoTrigger(tMs, false)) {
@@ -393,11 +414,12 @@ export class ContentAnalyzer {
       if (
         cue === null &&
         this.musicPresent &&
+        !this.speechDominant &&
         (this.inBreakdown || (this.grooveLowRef >= 0.40 && this.lowSigMed < 0.72 * this.grooveLowRef)) &&
         this.lowDipSince !== null && tMs - this.lowDipSince >= 3000 &&
         lowSig >= Math.max(0.45, 0.84 * this.grooveLowRef) &&
         (lowSig - this.prevLowSig >= 0.018 || params.novLow >= 1.4) &&
-        (!this.yamnetReady || this.musicProb >= 0.25 || this.vocalChant >= 0.35) &&
+        (!this.yamnetReady || this.musicProb >= 0.25 || this.electronic >= 0.15 || (!this.speechDominant && this.vocalChant >= 0.35)) &&
         this.canAutoTrigger(tMs, true) &&
         tMs - this.lastDropT >= 5000
       ) {
@@ -434,6 +456,7 @@ export class ContentAnalyzer {
           this.rawHighFast - this.rawHighSlow >= 0.055) &&
         this.highOnsetDensity >= 2.0 &&
         this.musicPresent &&
+        !this.speechDominant &&
         !this.antiDropActive;
 
       if (!this.hiHatActive) {
@@ -442,7 +465,8 @@ export class ContentAnalyzer {
           if (
             tMs - this.hiHatHoldSince >= 450 &&
             this.musicPresent &&
-            (!this.yamnetReady || this.musicProb >= 0.28 || this.vocalChant >= 0.35) &&
+            !this.speechDominant &&
+            (!this.yamnetReady || this.musicProb >= 0.28 || this.electronic >= 0.15 || (!this.speechDominant && this.vocalChant >= 0.35)) &&
             this.canAutoTrigger(tMs, false)
           ) {
             this.hiHatActive = true;
@@ -512,6 +536,34 @@ export class ContentAnalyzer {
     this.yamnetInferMs = frame.inferMs;
     this.topClass = frame.topClass;
     this.refreshShiftScore();
+    this.speechProb = typeof frame.speech === "number"
+      ? frame.speech
+      : SPEECH_TOP_RE.test(frame.topClass) ? Math.max(frame.vocalChant, 0.65) : 0;
+    // First ready YAMNet frame: wipe any music latch accumulated from raw-only startup
+    // (mic open before the WASM model warms up would otherwise hold cues for 8s).
+    if (frame.ready && !this.sawFirstYamnet) {
+      this.sawFirstYamnet = true;
+      this.lastMusicSeenT = -1e9;
+      this.musicPresent = false;
+      this.musicConfirmStreak = 0;
+    }
+    this.speechDominant = this.evaluateSpeechDominant();
+    // 3-hop music confirmation (only on semantic hops — 16ms samples must not inflate it).
+    if (!frame.ready || this.speechDominant) {
+      this.musicConfirmStreak = 0;
+    } else if (this.musicProb >= 0.55 || this.electronic >= 0.30 || this.lastDrums >= 0.30) {
+      this.musicConfirmStreak = 3;
+    } else if ((this.musicProb >= 0.30 || this.electronic >= 0.15 || this.lastDrums >= 0.18) && this.speechProb < 0.30) {
+      this.musicConfirmStreak = Math.min(3, this.musicConfirmStreak + 1);
+    } else {
+      this.musicConfirmStreak = 0;
+    }
+    if (this.speechDominant) {
+      this.speechDominantSince ??= frame.tMs;
+      if (frame.tMs - this.speechDominantSince >= 1000) this.lastMusicSeenT = -1e9;
+    } else {
+      this.speechDominantSince = null;
+    }
     this.refreshMusicGate(frame.tMs);
     if (!frame.ready) return null;
 
@@ -519,7 +571,7 @@ export class ContentAnalyzer {
       const canFire = frame.vocalChant >= 0.70
         ? frame.tMs - this.lastAutoTriggerT >= 2500
         : this.canAutoTrigger(frame.tMs, false);
-      if (canFire && this.musicPresent) {
+      if (canFire && this.musicPresent && !this.speechDominant) {
         this.vocalActive = true;
         this.vocalLowSince = null;
         return this.makeCue("vocal-entry", {
@@ -535,7 +587,7 @@ export class ContentAnalyzer {
       if (frame.tMs - this.vocalLowSince >= 3000 || frame.yamnetNovelty >= 0.38) {
         this.vocalActive = false;
         this.vocalLowSince = null;
-        if (this.canAutoTrigger(frame.tMs, false) && this.musicPresent) {
+        if (this.canAutoTrigger(frame.tMs, false) && this.musicPresent && !this.speechDominant) {
           return this.makeCue("vocal-exit", {
             type: "section", tMs: frame.tMs, confidence: 0.72, reason: "C1 VOCAL/CHANT exit",
             novLow: this.lastNovLow, density: this.lastDensity, bpm: this.lastBpm, cell: this.lastCell,
@@ -567,6 +619,11 @@ export class ContentAnalyzer {
     this.hiHatActive = false;
     this.effectiveDensity = 0;
     this.musicPresent = false;
+    this.speechProb = 0;
+    this.speechDominant = false;
+    this.sawFirstYamnet = false;
+    this.musicConfirmStreak = 0;
+    this.speechDominantSince = null;
     this.lowClipping = false;
     this.clipFrac = 0;
     this.densityRef = 2.2;
@@ -619,10 +676,10 @@ export class ContentAnalyzer {
   }
 
   private maybeArrangementCue(tMs: number): ContentCue | null {
-    if (!this.musicPresent) return null;
+    if (!this.musicPresent || this.speechDominant) return null;
     if (!(this.shiftScore >= 0.80 || (this.yamnetReady && this.yamnetNovelty >= 0.45))) return null;
     const gate = this.yamnetReady
-      ? this.musicProb >= 0.30 || this.vocalChant >= 0.40
+      ? this.musicProb >= 0.30 || this.electronic >= 0.15 || (!this.speechDominant && this.vocalChant >= 0.40)
       : this.lastReg >= 0.20 || this.lastRawTotal >= 0.35;
     if (!gate) return null;
     if (!this.canAutoTrigger(tMs, false)) return null;
@@ -639,6 +696,7 @@ export class ContentAnalyzer {
    * pulse (novLow spike or dense HIGH onsets) when the tempo sits in 70..170 BPM.
    */
   private maybeGroovePulse(params: SampleParams, tMs: number): ContentCue | null {
+    if (!this.musicPresent || this.speechDominant) return null;
     // The first auto cue of a track must come from real detection — the filler never
     // pre-empts it, so it also never steals that event's cooldown.
     if (this.lastAutoTriggerT <= -1e8) return null;
@@ -658,16 +716,39 @@ export class ContentAnalyzer {
   /** Music evidence for the 8s hold gate (YAMNet posteriors + clipped sub-bass fallback). */
   private hasMusicEvidence(): boolean {
     if (this.yamnetReady) {
-      if (this.musicProb >= 0.18 || this.electronic >= 0.08 || this.lastDrums >= 0.12) return true;
-      // A clipped sub-bass PA often reads as "Vehicle"/"Truck" to YAMNet; sustained loud LOW
-      // plus real MID/HIGH rhythmic onsets still confirms music.
-      return this.rawLowMed >= 0.80 &&
-        (this.highOnsetDensity >= 1.2 || this.midOnsetDensity >= 1.2 || this.lastDensity >= 1.2);
+      if (this.isClippedClubPa()) return true;
+      if (this.speechDominant) return false;
+      if (!this.musicPresent) return this.musicConfirmStreak >= 3;
+      return this.musicProb >= 0.22 || this.electronic >= 0.12 || this.lastDrums >= 0.14;
     }
-    return this.lastRawTotal >= 0.25 || this.lastDensity >= 1.0;
+    return this.isClippedClubPa() ||
+      (this.lastRawTotal >= 0.40 && this.lastDensity >= 1.5) ||
+      (this.lastRawTotal === 0 && this.lastDensity >= 1.5);
+  }
+
+  /** A clipped sub-bass club PA often reads as "Vehicle"/"Truck" to YAMNet; sustained loud
+   *  LOW plus real MID/HIGH rhythmic onsets still confirms music (and defeats the speech gate). */
+  private isClippedClubPa(): boolean {
+    return this.rawLowMed >= 0.80 &&
+      (this.highOnsetDensity >= 1.2 || this.midOnsetDensity >= 1.2 || this.lastDensity >= 1.2);
+  }
+
+  /** M4.9.1: spoken voice dominates only when no strong music backing is present. */
+  private evaluateSpeechDominant(): boolean {
+    if (!this.yamnetReady || this.isClippedClubPa()) return false;
+    const strongMusicBacking = this.musicProb >= 0.50 || this.electronic >= 0.22 || this.lastDrums >= 0.22;
+    return !strongMusicBacking && (
+      (SPEECH_TOP_RE.test(this.topClass) && this.musicProb < 0.45) ||
+      (this.speechProb >= 0.38 && this.speechProb >= this.musicProb * 1.15)
+    );
   }
 
   private refreshMusicGate(tMs: number): void {
+    this.speechDominant = this.evaluateSpeechDominant();
+    if (this.yamnetReady && this.speechDominant && !this.isClippedClubPa()) {
+      this.musicPresent = false;
+      return;
+    }
     if (this.hasMusicEvidence()) {
       this.lastMusicSeenT = tMs;
       this.musicPresent = true;
