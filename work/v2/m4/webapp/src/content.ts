@@ -10,6 +10,9 @@
 //   arrangement— fused YAMNet + chroma novelty shift without loudness change
 // M4.8: adaptive RELATIVE density (densityRef) + effectiveDensity so the Col 2/3 motion
 // tiers unlock on room mics and clean feeds alike.
+// M4.9: Music Gate (YAMNet posteriors with an 8s hold so post-show talking never fires
+// cues), low-band clipping detector + MID-onset fallback (clipped sub-bass club PA pins
+// raw.low at 1.0 → YAMNet says "Vehicle"), and the dual-track groove auto-advance.
 // Erasable-syntax-only for node --test.
 
 import type { BandEnergy } from "./dsp.ts";
@@ -46,9 +49,30 @@ export interface ContentState {
   lastCue: string | null;
   hiHatActive: boolean;
   effectiveDensity: number;
+  /** M4.9: Music Gate verdict (post-show speech must hold every auto cue). */
+  musicPresent: boolean;
+  /** M4.9: raw.low ≥ 0.99 for ≥25% of the last 3s → the sub-bass is clipping. */
+  lowClipping: boolean;
+  clipFrac: number;
+  pace: PaceMode;
 }
 
-export type ContentCueKind = "breakdown" | "drop-return" | "vocal-entry" | "vocal-exit" | "hihat-lift" | "arrangement";
+export type PaceMode = "slow" | "medium" | "fast";
+
+/** Groove auto-advance period per operator pace (no cue → keep the decks rotating). */
+export const PACE_GROOVE_MS: Record<PaceMode, number> = { slow: 22000, medium: 12000, fast: 6500 };
+/** Section cooldown per pace; medium stays at the M4.7 4.5s so existing contracts hold. */
+export const PACE_COOLDOWN_MS: Record<PaceMode, number> = { slow: 7000, medium: 4500, fast: 2500 };
+
+const MUSIC_HOLD_MS = 8000;
+const CLIP_EMA_MS = 3000;
+const CLIP_THRESHOLD = 0.25;
+const CLIP_DENSITY_FLOOR = 2.5;
+const GROOVE_BEAT_SNAP_MS = 1500;
+
+export type ContentCueKind =
+  | "breakdown" | "drop-return" | "vocal-entry" | "vocal-exit" | "hihat-lift" | "arrangement"
+  | "groove-pulse";
 
 export interface ContentCue {
   event: StructureEvent;
@@ -115,6 +139,48 @@ export interface SampleParams {
 }
 
 /**
+ * Band onset density (onsets per second over a 2s window) with an adaptive 3s
+ * mean/variance threshold — the M4.8 HIGH-band tracker extracted so the M4.9 MID
+ * fallback can share the exact same EMA math instead of duplicating it.
+ */
+class BandPulseTracker {
+  private ring: number[] = [];
+  private deltaMean = 0;
+  private deltaVar = 0;
+  private onsets: number[] = [];
+  private lastOnsetT = -1e9;
+  density = 0;
+
+  /** Feed one band value (0..1) at `tMs`; `dtMs` is clamped like the M4.8 predictor. */
+  update(value: number, dtMs: number, tMs: number): void {
+    this.ring.push(value);
+    if (this.ring.length > 4) this.ring.shift();
+    const delta = Math.max(0, value - this.ring[0]);
+    const a = 1 - Math.exp(-Math.max(1, Math.min(250, dtMs)) / 3000);
+    const dv = delta - this.deltaMean;
+    this.deltaMean += dv * a;
+    this.deltaVar += (dv * dv - this.deltaVar) * a;
+    const std = Math.sqrt(Math.max(0, this.deltaVar));
+    const threshold = Math.max(0.008, 1.5 * this.deltaMean + 0.9 * std);
+    if (delta > threshold && tMs - this.lastOnsetT >= 90) {
+      this.lastOnsetT = tMs;
+      this.onsets.push(tMs);
+    }
+    while (this.onsets.length > 0 && this.onsets[0] < tMs - 2000) this.onsets.shift();
+    this.density = this.onsets.length / 2;
+  }
+
+  reset(): void {
+    this.ring = [];
+    this.deltaMean = 0;
+    this.deltaVar = 0;
+    this.onsets = [];
+    this.lastOnsetT = -1e9;
+    this.density = 0;
+  }
+}
+
+/**
  * C1 content analyzer: rolling chroma novelty + raw-energy groove/anti-drop tracker +
  * YAMNet vocal hysteresis + fused arrangement-shift detector. Every emitted cue calls
  * noteAutoTrigger() so the shared anti-chatter cooldowns hold even when the decision
@@ -140,21 +206,25 @@ export class ContentAnalyzer {
   inBreakdown = false;
   hiHatActive = false;
   effectiveDensity = 0;
+  musicPresent = false;
+  lowClipping = false;
+  clipFrac = 0;
+  pace: PaceMode = "medium";
 
   private densityRef = 2.2;
   private rawHighFast = 0;
   private rawHighSlow = 0;
-  private prevHighRing: number[] = [];
-  private dHighMean = 0;
-  private dHighVar = 0;
-  private highOnsets: number[] = [];
-  private lastHighOnsetT = -1e9;
+  private readonly highPulse = new BandPulseTracker();
+  private readonly midPulse = new BandPulseTracker();
   private highOnsetDensity = 0;
+  private midOnsetDensity = 0;
   private hiHatHoldSince: number | null = null;
   private hiHatLowSince: number | null = null;
 
   private lastSemantic: SemanticFrame | null = null;
   private lastCue: string | null = null;
+  private lastDrums = 0;
+  private lastMusicSeenT = -1e9;
 
   private lastT = 0;
   private lastDensity = 0;
@@ -164,9 +234,10 @@ export class ContentAnalyzer {
   private lastCell: GridCell = { row: 1, col: 1 };
   private lastRawTotal = 0;
 
-  private rawLowFast = 0;
+  private lowSigFast = 0;
+  private lowSigMed = 0;
   private rawLowMed = 0;
-  private prevRawLow = 0;
+  private prevLowSig = 0;
   private grooveLowRef = 0;
 
   private antiDropSince: number | null = null;
@@ -200,11 +271,23 @@ export class ContentAnalyzer {
       lastCue: this.lastCue,
       hiHatActive: this.hiHatActive,
       effectiveDensity: this.effectiveDensity,
+      musicPresent: this.musicPresent,
+      lowClipping: this.lowClipping,
+      clipFrac: this.clipFrac,
+      pace: this.pace,
     };
   }
 
   getEffectiveDensity(): number {
     return this.effectiveDensity;
+  }
+
+  isMusicPresent(): boolean {
+    return this.musicPresent;
+  }
+
+  setPace(pace: PaceMode): void {
+    this.pace = pace;
   }
 
   noteAutoTrigger(tMs: number, isDrop = false): void {
@@ -214,10 +297,10 @@ export class ContentAnalyzer {
   }
 
   /** Shared cooldown. Drop: 4.5s since last drop AND 2.5s since last section (so a drop
-   *  2.5s+ after a breakdown is never blocked). Section: 4.5s since any auto trigger. */
+   *  2.5s+ after a breakdown is never blocked). Section: pace-dependent since any auto trigger. */
   canAutoTrigger(tMs: number, isDrop: boolean): boolean {
     if (isDrop) return tMs - this.lastDropTriggerT >= 4500 && tMs - this.lastSectionTriggerT >= 2500;
-    return tMs - this.lastAutoTriggerT >= 4500;
+    return tMs - this.lastAutoTriggerT >= PACE_COOLDOWN_MS[this.pace];
   }
 
   /** False-drop suppressor for the detector's baseline drops. `raw === undefined`
@@ -225,6 +308,7 @@ export class ContentAnalyzer {
   shouldAllowBaselineDrop(raw: BandEnergy | undefined, density: number, tMs: number): boolean {
     void tMs;
     if (!raw) return true;
+    if (!this.musicPresent) return false;
     if (density < 1.3 && raw.low + raw.mid + raw.high < 0.85) return false;
     if (this.grooveLowRef >= 0.45 && raw.low < 0.74 * this.grooveLowRef) return false;
     if (this.yamnetReady && this.musicProb < 0.22 && this.vocalChant < 0.30) return false;
@@ -252,20 +336,31 @@ export class ContentAnalyzer {
       const raw = params.raw;
       this.lastRawTotal = raw.low + raw.mid + raw.high;
       const dtSlow = Math.min(dt, 250);
-      this.rawLowFast += (raw.low - this.rawLowFast) * (1 - Math.exp(-dtSlow / 250));
+
+      // ── M4.9 low-band clipping: how often raw.low pins at the ADC ceiling ──
+      const clipNow = raw.low >= 0.99 ? 1 : 0;
+      this.clipFrac += (clipNow - this.clipFrac) * (1 - Math.exp(-dtSlow / CLIP_EMA_MS));
+      this.lowClipping = this.clipFrac >= CLIP_THRESHOLD;
+
+      // A clipped LOW has no contrast left — blend in MID so a kick/bass drop is still
+      // visible (venue raws sit at 1.0 for minutes while YAMNet hears "Vehicle").
+      const lowSig = this.lowClipping ? 0.35 * raw.low + 0.65 * raw.mid : raw.low;
+      this.lowSigFast += (lowSig - this.lowSigFast) * (1 - Math.exp(-dtSlow / 250));
+      this.lowSigMed += (lowSig - this.lowSigMed) * (1 - Math.exp(-dtSlow / 3000));
       this.rawLowMed += (raw.low - this.rawLowMed) * (1 - Math.exp(-dtSlow / 3000));
+      this.refreshMusicGate(tMs);
 
       // Groove low reference: rises only in rhythmic music (density gate), decays very slowly
       // so an AmbientGate creep cannot erase "the bass used to be here".
-      if (raw.low > this.grooveLowRef && params.density >= 1.5) {
-        this.grooveLowRef += (raw.low - this.grooveLowRef) * (1 - Math.exp(-dtSlow / 500));
-      } else if (raw.low < this.grooveLowRef) {
-        this.grooveLowRef += (raw.low - this.grooveLowRef) * (1 - Math.exp(-dtSlow / 45000));
+      if (lowSig > this.grooveLowRef && params.density >= 1.5) {
+        this.grooveLowRef += (lowSig - this.grooveLowRef) * (1 - Math.exp(-dtSlow / 500));
+      } else if (lowSig < this.grooveLowRef) {
+        this.grooveLowRef += (lowSig - this.grooveLowRef) * (1 - Math.exp(-dtSlow / 45000));
       }
 
       // Instant anti-drop / breakdown: bass collapses vs its 3s mean while a groove exists.
-      if (this.grooveLowRef >= 0.40 && this.rawLowMed >= 0.35) {
-        const lowDropped = raw.low <= this.rawLowMed * 0.65 || this.rawLowMed - raw.low >= 0.085;
+      if (this.grooveLowRef >= 0.40 && this.lowSigMed >= 0.35) {
+        const lowDropped = lowSig <= this.lowSigMed * 0.65 || this.lowSigMed - lowSig >= 0.085;
         if (lowDropped) {
           if (this.antiDropSince === null) this.antiDropSince = tMs;
         } else {
@@ -275,7 +370,7 @@ export class ContentAnalyzer {
         if (lowDropped && this.antiDropSince !== null && tMs - this.antiDropSince >= 220 && !this.inBreakdown) {
           this.inBreakdown = true;
           this.breakdownSince = tMs;
-          if (tMs - this.lastAutoTriggerT >= 4500) {
+          if (this.canAutoTrigger(tMs, false)) {
             cue = this.makeCue("breakdown", {
               type: "section", tMs, confidence: 0.72, reason: "C1 BREAKDOWN anti-drop",
               novLow: params.novLow, density: params.density, bpm: params.bpm, cell: params.cell,
@@ -288,7 +383,7 @@ export class ContentAnalyzer {
       }
 
       // Bass-dip clock for the kick-return drop (starts before breakdown detection).
-      if (this.inBreakdown || (this.grooveLowRef >= 0.40 && this.rawLowMed < 0.72 * this.grooveLowRef)) {
+      if (this.inBreakdown || (this.grooveLowRef >= 0.40 && this.lowSigMed < 0.72 * this.grooveLowRef)) {
         if (this.lowDipSince === null) this.lowDipSince = tMs;
       } else {
         this.lowDipSince = null;
@@ -297,10 +392,11 @@ export class ContentAnalyzer {
       // Raw kick-return drop: bass comes back after a ≥3s dip.
       if (
         cue === null &&
-        (this.inBreakdown || (this.grooveLowRef >= 0.40 && this.rawLowMed < 0.72 * this.grooveLowRef)) &&
+        this.musicPresent &&
+        (this.inBreakdown || (this.grooveLowRef >= 0.40 && this.lowSigMed < 0.72 * this.grooveLowRef)) &&
         this.lowDipSince !== null && tMs - this.lowDipSince >= 3000 &&
-        raw.low >= Math.max(0.45, 0.84 * this.grooveLowRef) &&
-        (raw.low - this.prevRawLow >= 0.018 || params.novLow >= 1.4) &&
+        lowSig >= Math.max(0.45, 0.84 * this.grooveLowRef) &&
+        (lowSig - this.prevLowSig >= 0.018 || params.novLow >= 1.4) &&
         (!this.yamnetReady || this.musicProb >= 0.25 || this.vocalChant >= 0.35) &&
         this.canAutoTrigger(tMs, true) &&
         tMs - this.lastDropT >= 5000
@@ -315,7 +411,7 @@ export class ContentAnalyzer {
           novLow: params.novLow, density: params.density, bpm: params.bpm, cell: params.cell,
         }, [0, 0.55, 0.55, 0, 0, 0, 0, 0, 0], true);
       }
-      this.prevRawLow = raw.low;
+      this.prevLowSig = lowSig;
 
       // ── M4.8 adaptive RELATIVE density reference (30s EMA, only while sound is present) ──
       if (this.lastRawTotal > 0.20 || params.density > 0.5) {
@@ -323,31 +419,21 @@ export class ContentAnalyzer {
         this.densityRef = clamp(this.densityRef + (params.density - this.densityRef) * aRef, 1.2, 6.0);
       }
 
-      // ── M4.8 independent RELATIVE hi-hat / high-band lift detector ──
+      // ── independent RELATIVE hi-hat / high-band lift detector (shared MID tracker M4.9) ──
       // 4-sample ring ≈ 48ms lookback; the fast/slow HIGH EMAs run at 400ms / 6s so a hat
       // layer that is merely louder than the room floor still clears the RATIO test.
-      this.prevHighRing.push(raw.high);
-      if (this.prevHighRing.length > 4) this.prevHighRing.shift();
-      const dHigh = Math.max(0, raw.high - this.prevHighRing[0]);
       this.rawHighFast += (raw.high - this.rawHighFast) * (1 - Math.exp(-dtSlow / 400));
       this.rawHighSlow += (raw.high - this.rawHighSlow) * (1 - Math.exp(-dtSlow / 6000));
-      const a3 = 1 - Math.exp(-dtSlow / 3000);
-      const dHi = dHigh - this.dHighMean;
-      this.dHighMean += dHi * a3;
-      this.dHighVar += (dHi * dHi - this.dHighVar) * a3;
-      const dHighStd = Math.sqrt(Math.max(0, this.dHighVar));
-      const highOnsetTh = Math.max(0.008, 1.5 * this.dHighMean + 0.9 * dHighStd);
-      if (dHigh > highOnsetTh && tMs - this.lastHighOnsetT >= 90) {
-        this.lastHighOnsetT = tMs;
-        this.highOnsets.push(tMs);
-      }
-      while (this.highOnsets.length > 0 && this.highOnsets[0] < tMs - 2000) this.highOnsets.shift();
-      this.highOnsetDensity = this.highOnsets.length / 2;
+      this.highPulse.update(raw.high, dtSlow, tMs);
+      this.midPulse.update(raw.mid, dtSlow, tMs);
+      this.highOnsetDensity = this.highPulse.density;
+      this.midOnsetDensity = this.midPulse.density;
 
       const highLifted =
         (this.rawHighFast >= Math.max(0.04, this.rawHighSlow * 1.38) ||
           this.rawHighFast - this.rawHighSlow >= 0.055) &&
         this.highOnsetDensity >= 2.0 &&
+        this.musicPresent &&
         !this.antiDropActive;
 
       if (!this.hiHatActive) {
@@ -355,6 +441,7 @@ export class ContentAnalyzer {
           if (this.hiHatHoldSince === null) this.hiHatHoldSince = tMs;
           if (
             tMs - this.hiHatHoldSince >= 450 &&
+            this.musicPresent &&
             (!this.yamnetReady || this.musicProb >= 0.28 || this.vocalChant >= 0.35) &&
             this.canAutoTrigger(tMs, false)
           ) {
@@ -385,6 +472,15 @@ export class ContentAnalyzer {
       //    Col 3 when the relative groove + hat / high-onset energy lifts) ──
       if (this.inBreakdown && !this.hiHatActive) {
         this.effectiveDensity = clamp((params.density / Math.max(1.2, this.densityRef)) * 2.2, 0, 2.4);
+      } else if (this.lowClipping) {
+        // Clipped sub-bass: the LOW tier carries no contrast, so the MID/HIGH taps decide Col 3.
+        const midHighOnset = Math.max(this.highOnsetDensity, this.midOnsetDensity);
+        this.effectiveDensity = clamp(
+          (params.density / Math.max(1.2, this.densityRef)) * 3.0 +
+            (this.hiHatActive ? 1.8 : 0) +
+            (midHighOnset >= CLIP_DENSITY_FLOOR ? 1.4 : 0),
+          0, 8.5,
+        );
       } else {
         this.effectiveDensity = clamp(
           (params.density / Math.max(1.2, this.densityRef)) * 3.3 +
@@ -395,8 +491,12 @@ export class ContentAnalyzer {
       }
     } else {
       this.lastRawTotal = 0;
+      this.refreshMusicGate(tMs);
     }
 
+    if (cue === null && params.raw && this.musicPresent && !this.inBreakdown) {
+      cue = this.maybeGroovePulse(params, tMs);
+    }
     if (cue === null) cue = this.maybeArrangementCue(tMs);
     return cue;
   }
@@ -408,16 +508,18 @@ export class ContentAnalyzer {
     this.musicProb = frame.music;
     this.vocalChant = frame.vocalChant;
     this.electronic = frame.electronic;
+    this.lastDrums = frame.drums;
     this.yamnetInferMs = frame.inferMs;
     this.topClass = frame.topClass;
     this.refreshShiftScore();
+    this.refreshMusicGate(frame.tMs);
     if (!frame.ready) return null;
 
     if (!this.vocalActive && frame.vocalChant >= 0.55) {
       const canFire = frame.vocalChant >= 0.70
         ? frame.tMs - this.lastAutoTriggerT >= 2500
         : this.canAutoTrigger(frame.tMs, false);
-      if (canFire) {
+      if (canFire && this.musicPresent) {
         this.vocalActive = true;
         this.vocalLowSince = null;
         return this.makeCue("vocal-entry", {
@@ -433,7 +535,7 @@ export class ContentAnalyzer {
       if (frame.tMs - this.vocalLowSince >= 3000 || frame.yamnetNovelty >= 0.38) {
         this.vocalActive = false;
         this.vocalLowSince = null;
-        if (this.canAutoTrigger(frame.tMs, false)) {
+        if (this.canAutoTrigger(frame.tMs, false) && this.musicPresent) {
           return this.makeCue("vocal-exit", {
             type: "section", tMs: frame.tMs, confidence: 0.72, reason: "C1 VOCAL/CHANT exit",
             novLow: this.lastNovLow, density: this.lastDensity, bpm: this.lastBpm, cell: this.lastCell,
@@ -464,19 +566,22 @@ export class ContentAnalyzer {
     this.inBreakdown = false;
     this.hiHatActive = false;
     this.effectiveDensity = 0;
+    this.musicPresent = false;
+    this.lowClipping = false;
+    this.clipFrac = 0;
     this.densityRef = 2.2;
     this.rawHighFast = 0;
     this.rawHighSlow = 0;
-    this.prevHighRing = [];
-    this.dHighMean = 0;
-    this.dHighVar = 0;
-    this.highOnsets = [];
-    this.lastHighOnsetT = -1e9;
+    this.highPulse.reset();
+    this.midPulse.reset();
     this.highOnsetDensity = 0;
+    this.midOnsetDensity = 0;
     this.hiHatHoldSince = null;
     this.hiHatLowSince = null;
     this.lastSemantic = null;
     this.lastCue = null;
+    this.lastDrums = 0;
+    this.lastMusicSeenT = -1e9;
     this.lastT = 0;
     this.lastDensity = 0;
     this.lastReg = 0;
@@ -484,9 +589,10 @@ export class ContentAnalyzer {
     this.lastBpm = null;
     this.lastCell = { row: 1, col: 1 };
     this.lastRawTotal = 0;
-    this.rawLowFast = 0;
+    this.lowSigFast = 0;
+    this.lowSigMed = 0;
     this.rawLowMed = 0;
-    this.prevRawLow = 0;
+    this.prevLowSig = 0;
     this.grooveLowRef = 0;
     this.antiDropSince = null;
     this.lowDipSince = null;
@@ -496,6 +602,8 @@ export class ContentAnalyzer {
     this.lastSectionTriggerT = -1e9;
     this.lastDropTriggerT = -1e9;
     this.lastDropT = -1e9;
+    // this.pace intentionally survives reset — Start/Recalibrate must not erase the
+    // operator's selected pace (same rule as the master mode).
   }
 
   private makeCue(kind: ContentCueKind, event: StructureEvent, cellBias: number[], isDrop: boolean): ContentCue {
@@ -511,6 +619,7 @@ export class ContentAnalyzer {
   }
 
   private maybeArrangementCue(tMs: number): ContentCue | null {
+    if (!this.musicPresent) return null;
     if (!(this.shiftScore >= 0.80 || (this.yamnetReady && this.yamnetNovelty >= 0.45))) return null;
     const gate = this.yamnetReady
       ? this.musicProb >= 0.30 || this.vocalChant >= 0.40
@@ -522,6 +631,49 @@ export class ContentAnalyzer {
       type: "section", tMs, confidence, reason: `C1 ARRANGEMENT shift (${this.shiftScore.toFixed(2)})`,
       novLow: this.lastNovLow, density: this.lastDensity, bpm: this.lastBpm, cell: this.lastCell,
     }, [0, 0, 0, 0, 0, 0, 0, 0, 0], false);
+  }
+
+  /**
+   * Dual-track filler: keep the decks rotating when the music grooves but no real section
+   * cue lands. Cadence = PACE_GROOVE_MS[pace]; the last 1.5s may snap early on a beat-ish
+   * pulse (novLow spike or dense HIGH onsets) when the tempo sits in 70..170 BPM.
+   */
+  private maybeGroovePulse(params: SampleParams, tMs: number): ContentCue | null {
+    // The first auto cue of a track must come from real detection — the filler never
+    // pre-empts it, so it also never steals that event's cooldown.
+    if (this.lastAutoTriggerT <= -1e8) return null;
+    const grooveMs = PACE_GROOVE_MS[this.pace];
+    const since = tMs - this.lastAutoTriggerT;
+    if (since < grooveMs - GROOVE_BEAT_SNAP_MS) return null;
+    if (!this.canAutoTrigger(tMs, false)) return null;
+    const nearBeat = params.bpm !== null && params.bpm >= 70 && params.bpm <= 170 &&
+      (params.novLow >= 0.8 || this.highOnsetDensity >= 2.5);
+    if (since < grooveMs && !nearBeat) return null;
+    return this.makeCue("groove-pulse", {
+      type: "section", tMs, confidence: 0.72, reason: `C1 GROOVE pulse (${this.pace})`,
+      novLow: params.novLow, density: params.density, bpm: params.bpm, cell: params.cell,
+    }, [0.42, 0.42, 0.42, 0, 0, 0, 0, 0, 0], false);
+  }
+
+  /** Music evidence for the 8s hold gate (YAMNet posteriors + clipped sub-bass fallback). */
+  private hasMusicEvidence(): boolean {
+    if (this.yamnetReady) {
+      if (this.musicProb >= 0.18 || this.electronic >= 0.08 || this.lastDrums >= 0.12) return true;
+      // A clipped sub-bass PA often reads as "Vehicle"/"Truck" to YAMNet; sustained loud LOW
+      // plus real MID/HIGH rhythmic onsets still confirms music.
+      return this.rawLowMed >= 0.80 &&
+        (this.highOnsetDensity >= 1.2 || this.midOnsetDensity >= 1.2 || this.lastDensity >= 1.2);
+    }
+    return this.lastRawTotal >= 0.25 || this.lastDensity >= 1.0;
+  }
+
+  private refreshMusicGate(tMs: number): void {
+    if (this.hasMusicEvidence()) {
+      this.lastMusicSeenT = tMs;
+      this.musicPresent = true;
+      return;
+    }
+    this.musicPresent = tMs - this.lastMusicSeenT <= MUSIC_HOLD_MS && this.lastRawTotal >= 0.20;
   }
 
   private addChromaFrame(tMs: number, chroma: number[]): void {

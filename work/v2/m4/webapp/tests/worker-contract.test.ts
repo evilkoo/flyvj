@@ -8,6 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { WorkerInMsg } from "../src/decision.worker.ts";
 import type { BandEnergy } from "../src/dsp.ts";
+import type { SemanticFrame } from "../src/content.ts";
 
 type OutMsg = Record<string, unknown>;
 type Handler = (e: { data: unknown }) => void;
@@ -56,6 +57,15 @@ function snapshotSession(m: OutMsg): SessionPair[] {
   assert.ok(Array.isArray(session), `expected session array on "${String(m.kind)}"`);
   return JSON.parse(JSON.stringify(session)) as SessionPair[];
 }
+
+// MUST run first: the contract test below switches triggerMode to "clip" and the
+// worker module instance persists for the whole file.
+test("M4.9 default: triggerMode starts as 'column' before any setTriggerMode", async () => {
+  await ensureWorkerLoaded();
+  send({ type: "auto", tMs: 0 }); // any handled message posts state
+  const st = lastOf("state") as { triggerMode: string };
+  assert.equal(st.triggerMode, "column");
+});
 
 test("decision.worker in/out message contract end-to-end", async () => {
   const globalScope = globalThis as { self?: unknown };
@@ -212,6 +222,62 @@ test("C1 contract: chroma samples + semantic frames populate state.content; rese
   assert.equal(st2.content.lastCue, null);
   assert.equal(st2.content.chromaNovelty, 0);
   assert.equal(st2.content.yamnetReady, false);
+});
+
+test("M4.9 setPace: state reflects the chosen pace and the pace survives reset", async () => {
+  await ensureWorkerLoaded();
+  send({ type: "setPace", pace: "slow" });
+  let st = lastOf("state") as { content: { pace: string } };
+  assert.equal(st.content.pace, "slow");
+
+  send({ type: "reset" });
+  send({ type: "auto", tMs: 0 });
+  st = lastOf("state") as { content: { pace: string } };
+  assert.equal(st.content.pace, "slow", "pace is an operator choice — reset keeps it");
+
+  send({ type: "setPace", pace: "medium" }); // restore the default for later tests
+  st = lastOf("state") as { content: { pace: string } };
+  assert.equal(st.content.pace, "medium");
+});
+
+test("M4.9 softGrace: auto cue inside the operator window posts a hold, then AUTO resumes", async () => {
+  await ensureWorkerLoaded();
+  const bands: BandEnergy = { low: 0.6, mid: 0.3, high: 0.15 };
+  const entryFrame = (tMs: number): SemanticFrame => ({
+    tMs, ready: true, music: 0.85, electronic: 0.05, vocalChant: 0.7, drums: 0.1,
+    silence: 0.02, yamnetNovelty: 0.1, topClass: "Singing", inferMs: 20,
+  });
+  const warmUp = (): void => {
+    send({ type: "reset" });
+    send({ type: "auto", tMs: 0 });
+    for (let i = 0; i < 8; i++) send({ type: "sample", tMs: 100 + i * 16, bands, raw: bands });
+  };
+  type DecPost = { decision: { kind: string; reason: string; cell: unknown } };
+  const decisionsSince = (start: number): DecPost[] =>
+    posted.slice(start).filter((m) => m.kind === "decision") as unknown as DecPost[];
+
+  // Grace active (until 10s) at frame t=300 → hold, no lastAutoCell spend.
+  warmUp();
+  send({ type: "softGrace", untilMs: 10000 });
+  let start = posted.length;
+  send({ type: "semantic", frame: entryFrame(300) });
+  let decs = decisionsSince(start);
+  assert.equal(decs.length, 1, "softGrace entry posts exactly one decision");
+  assert.equal(decs[0].decision.kind, "hold");
+  assert.equal(decs[0].decision.cell, null);
+  assert.match(decs[0].decision.reason, /^人手避讓中（剩 10s）— 原預選 .*VOCAL\/CHANT entry/);
+  const stGrace = lastOf("state") as { lastAutoCell: unknown };
+  assert.equal(stGrace.lastAutoCell, null, "hold must not touch the anti-repeat bag");
+
+  // Grace window already closed at frame t=300 → the same entry fires a trigger.
+  warmUp(); // reset also clears softGraceUntilMs
+  send({ type: "softGrace", untilMs: 200 });
+  start = posted.length;
+  send({ type: "semantic", frame: entryFrame(300) });
+  decs = decisionsSince(start);
+  assert.equal(decs.length, 1);
+  assert.equal(decs[0].decision.kind, "trigger");
+  assert.match(decs[0].decision.reason, /VOCAL\/CHANT entry/);
 });
 
 test("M4.8: BUILD-UP auto-triggers a Col 3 ACTIVE decision when cooled down, OVERRIDE suppresses it", async () => {

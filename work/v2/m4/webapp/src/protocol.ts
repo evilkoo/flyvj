@@ -16,6 +16,31 @@ export interface WsClip {
   id: number;
   name?: { value: string };
   connected?: ParamState;
+  audio?: unknown;
+  video?: unknown;
+}
+
+/** Playable deck (Arena 7 deck tab). `selected` is the deck-level select ParamState. */
+export interface WsDeck {
+  id: number;
+  name?: { value: string };
+  selected?: ParamState;
+  closed?: boolean;
+}
+
+/** ParamState plus the optional numeric min/max Arena reports for dashboard/link params. */
+export interface WsParamRange extends ParamState {
+  min?: number;
+  max?: number;
+}
+
+/** Composition / layer video effect with its parameter dictionary. */
+export interface WsEffect {
+  id?: number;
+  name?: string;
+  display_name?: string;
+  bypassed?: ParamState;
+  params?: Record<string, WsParamRange>;
 }
 
 export interface WsLayer {
@@ -23,6 +48,7 @@ export interface WsLayer {
   name?: { value: string };
   clips: WsClip[];
   master?: ParamState;
+  video?: { opacity?: ParamState; effects?: WsEffect[] };
 }
 
 export interface WsColumn {
@@ -35,6 +61,9 @@ export interface WsComposition {
   name?: { value: string };
   layers: WsLayer[];
   columns: WsColumn[];
+  decks?: WsDeck[];
+  video?: { effects?: WsEffect[] };
+  dashboard?: Record<string, ParamState & { min?: number; max?: number }>;
 }
 
 export interface WsParamMsg {
@@ -88,4 +117,20 @@ export function layerClearPath(layerIdx: number): string {
 
 export function paramByIdPath(paramId: number): string {
   return `/parameter/by-id/${paramId}`;
+}
+
+export function deckSelectPath(deckId: number): string {
+  return `/composition/decks/by-id/${deckId}/select`;
+}
+
+export function paramSetMsg(paramId: number, value: unknown): string {
+  return JSON.stringify({ action: "set", parameter: paramByIdPath(paramId), value });
+}
+
+export function paramSubscribeMsg(paramId: number): string {
+  return JSON.stringify({ action: "subscribe", parameter: paramByIdPath(paramId) });
+}
+
+export function paramUnsubscribeMsg(paramId: number): string {
+  return JSON.stringify({ action: "unsubscribe", parameter: paramByIdPath(paramId) });
 }

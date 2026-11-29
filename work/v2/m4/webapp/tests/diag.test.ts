@@ -7,10 +7,13 @@ import {
   DIAG_ENDPOINTS,
   DIAG_MAX_AUDIO_BYTES,
   DIAG_MAX_JSONL_LINES,
+  DIAG_MAX_EVENTS_JSONL_LINES,
+  DIAG_EVENTS_FILE,
   DIAG_MAX_META_BYTES,
   DIAG_MAX_BAND_SAMPLES,
   DIAG_AUDIO_MAX_MS,
   isLoopbackAddress,
+  isDiagEventKind,
   trimJsonlContent,
   chooseAudioMimeType,
   encodeDiagMetaHeader,
@@ -80,6 +83,33 @@ test("trimJsonlContent: default cap is DIAG_MAX_JSONL_LINES (2000 survive, 2001s
   assert.equal(trimmed.split("\n").filter((l) => l.length > 0).length, 2000);
   assert.ok(trimmed.startsWith('{"i":1}'));
   assert.ok(trimmed.endsWith('{"i":2000}\n'));
+});
+
+test("M4.9 events.jsonl: 50k cap and filename constants", () => {
+  assert.equal(DIAG_MAX_EVENTS_JSONL_LINES, 50_000);
+  assert.equal(DIAG_EVENTS_FILE, "events.jsonl");
+  assert.ok(DIAG_MAX_EVENTS_JSONL_LINES > DIAG_MAX_JSONL_LINES, "event audit outlives the tick window");
+});
+
+test("M4.9 isDiagEventKind: decision and arena-exec mirror, ticks never do", () => {
+  assert.equal(isDiagEventKind("decision"), true);
+  assert.equal(isDiagEventKind("arena-exec"), true);
+  assert.equal(isDiagEventKind("tick"), false);
+  assert.equal(isDiagEventKind("ticks"), false);
+  assert.equal(isDiagEventKind(undefined), false);
+  assert.equal(isDiagEventKind(null), false);
+  assert.equal(isDiagEventKind(1), false);
+  assert.equal(isDiagEventKind(""), false);
+});
+
+test("M4.9 events pruning: trimJsonlContent honours a custom 50k cap", () => {
+  const total = 50_002;
+  const lines = Array.from({ length: total }, (_, i) => `{"i":${i}}`).join("\n") + "\n";
+  const trimmed = trimJsonlContent(lines, DIAG_MAX_EVENTS_JSONL_LINES);
+  const kept = trimmed.split("\n").filter((l) => l.length > 0);
+  assert.equal(kept.length, 50_000);
+  assert.equal(kept[0], '{"i":2}');
+  assert.equal(kept[kept.length - 1], `{"i":${total - 1}}`);
 });
 
 test("chooseAudioMimeType: prefers webm;codecs=opus, then webm, then ogg, else empty", () => {

@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ContentAnalyzer, cosineDistance, extractChroma12,
+  ContentAnalyzer, cosineDistance, extractChroma12, PACE_GROOVE_MS,
   type ContentCue, type SemanticFrame,
 } from "../src/content.ts";
 import { decideOnEvent, MushroomBody } from "../src/decision.ts";
@@ -292,6 +292,140 @@ test("M4.8 effectiveDensity: steady groove (density ~2/s) sits in Col 2 MEDIUM",
   const st = c.state();
   assert.equal(st.effectiveDensity, d);
   assert.equal(st.hiHatActive, false);
+});
+
+// ── M4.9 Music Gate / low-band clipping / dual-track groove pulse ───────────
+
+const grooveRaw: BandEnergy = { low: 0.45, mid: 0.12, high: 0.04 };
+const steadyGroove = { density: 2.0, regularity: 0.5, novLow: 0.5, bpm: 128 as number | null, cell: cell(1, 1) };
+
+test("M4.9 Music Gate: pure speech (music 0.001, Speech) suppresses vocal-entry and groove-pulse", () => {
+  const c = new ContentAnalyzer();
+  const raw: BandEnergy = { low: 0.47, mid: 0.18, high: 0.05 };
+  const quiet = { density: 0.8, regularity: 0.2, novLow: 0.1, bpm: null as number | null, cell: cell(1, 1) };
+  const speech = { music: 0.001, electronic: 0, drums: 0.01, vocalChant: 0.7, topClass: "Speech" };
+  c.updateSemantic(frame(0, speech)); // YAMNet is up BEFORE the room ticks: no raw-only evidence
+  for (let t = 0; t <= 3000; t += 16) c.updateSample({ tMs: t, raw, ...quiet });
+
+  assert.equal(c.isMusicPresent(), false, "speech posteriors + quiet unclipped low = no music");
+  assert.equal(c.updateSemantic(frame(3160, speech)), null, "no vocal-entry without music evidence");
+  assert.equal(c.state().vocalActive, false);
+
+  c.noteAutoTrigger(0, false); // seed the groove window: the filler must still hold
+  let groovePulses = 0;
+  for (let t = 3200; t <= 16000; t += 16) {
+    const q = c.updateSample({ tMs: t, raw, ...quiet });
+    if (q && q.cueKind === "groove-pulse") groovePulses++;
+  }
+  assert.equal(groovePulses, 0, "groove-pulse holds while the room is speech");
+});
+
+test("M4.9 Music Gate: music + vocal passes; an 8s hold keeps music alive between YAMNet frames", () => {
+  const c = new ContentAnalyzer();
+  c.updateSample({ tMs: 500, raw: { low: 0.3, mid: 0.2, high: 0.1 }, density: 3, regularity: 0.5, novLow: 0.6, bpm: 128, cell: cell(2, 2) });
+  const entry = c.updateSemantic(frame(1000, { vocalChant: 0.6, topClass: "Singing" }));
+  assert.ok(entry, "music + vocal entry passes the gate");
+  assert.equal(entry.cueKind, "vocal-entry");
+  assert.equal(c.isMusicPresent(), true);
+
+  // YAMNet goes quiet at 1200 — the prior evidence holds for 8s, nothing after.
+  c.updateSemantic(frame(1200, { music: 0, electronic: 0, drums: 0, vocalChant: 0.1 }));
+  const raw: BandEnergy = { low: 0.3, mid: 0.2, high: 0.1 };
+  const p = { density: 1.0, regularity: 0.3, novLow: 0.2, bpm: null as number | null, cell: cell(2, 2) };
+  c.updateSample({ tMs: 8000, raw, ...p });
+  assert.equal(c.isMusicPresent(), true, "still inside the 8000ms hold");
+  c.updateSample({ tMs: 9500, raw, ...p });
+  assert.equal(c.isMusicPresent(), false, "hold expired");
+});
+
+test("M4.9 Music Gate: clipped sub-bass club PA confirms music even when YAMNet says Vehicle", () => {
+  const c = new ContentAnalyzer();
+  const PULSE = 192;
+  const ON = 64;
+  for (let t = 0; t <= 6000; t += 16) {
+    const mid = 0.12 + (t % PULSE < ON ? 0.25 : 0);
+    c.updateSample({
+      tMs: t, raw: { low: 1.0, mid, high: 0.30 }, density: 2.5,
+      regularity: 0.5, novLow: 0.6, bpm: 128, cell: cell(1, 1),
+    });
+  }
+  assert.equal(c.state().lowClipping, true);
+  assert.ok(c.state().clipFrac >= 0.25, `clipFrac ${c.state().clipFrac}`);
+
+  const vehicle = { music: 0.001, electronic: 0, drums: 0.01, vocalChant: 0.7, topClass: "Vehicle" };
+  const entry = c.updateSemantic(frame(6000, vehicle));
+  assert.equal(c.isMusicPresent(), true, "loud sustained LOW + rhythmic onsets still confirms music");
+  assert.ok(entry, "vocal entry on the PA passes despite the Vehicle label");
+  assert.equal(entry.cueKind, "vocal-entry");
+});
+
+test("M4.9 low-band clipping: raw.low pinned ≥0.99 for 25%+ of 3s flips lowClipping on, then releases", () => {
+  const c = new ContentAnalyzer();
+  for (let t = 0; t <= 4000; t += 16) {
+    c.updateSample({ tMs: t, raw: { low: 1.0, mid: 0.2, high: 0.1 }, density: 2, regularity: 0.5, novLow: 0.4, bpm: 128, cell: cell(1, 1) });
+  }
+  assert.equal(c.state().lowClipping, true);
+  assert.ok(c.state().clipFrac >= 0.25);
+
+  for (let t = 4016; t <= 14000; t += 16) {
+    c.updateSample({ tMs: t, raw: { low: 0.4, mid: 0.2, high: 0.1 }, density: 2, regularity: 0.5, novLow: 0.4, bpm: 128, cell: cell(1, 1) });
+  }
+  assert.equal(c.state().lowClipping, false, "clipFrac decays once the LOW stops pinning");
+  assert.ok(c.state().clipFrac < 0.25);
+});
+
+test("M4.9 groove-pulse: one filler per PACE_GROOVE_MS window at slow / medium / fast", () => {
+  for (const pace of ["slow", "medium", "fast"] as const) {
+    const c = new ContentAnalyzer();
+    c.setPace(pace);
+    c.noteAutoTrigger(0, false);
+    const grooveMs = PACE_GROOVE_MS[pace];
+    const pulses: ContentCue[] = [];
+    for (let t = 16; t <= grooveMs + 1000; t += 16) {
+      const q = c.updateSample({ tMs: t, raw: grooveRaw, ...steadyGroove });
+      if (q && q.cueKind === "groove-pulse") pulses.push(q);
+    }
+    assert.equal(pulses.length, 1, `${pace}: exactly one filler`);
+    assert.ok(Math.abs(pulses[0].event.tMs - grooveMs) <= 16, `${pace}: fires at its cadence (${pulses[0].event.tMs})`);
+    assert.equal(pulses[0].event.reason, `C1 GROOVE pulse (${pace})`);
+    assert.equal(pulses[0].event.type, "section");
+    assert.ok(Math.abs(pulses[0].event.confidence - 0.72) < 1e-9);
+    assert.deepEqual(pulses[0].cellBias, [0.42, 0.42, 0.42, 0, 0, 0, 0, 0, 0]);
+  }
+});
+
+test("M4.9 groove-pulse: holds through a breakdown; the first auto cue never comes from the filler", () => {
+  const c = new ContentAnalyzer();
+  c.noteAutoTrigger(0, false);
+  // 8s of groove so the 3s LOW mean clears the anti-drop floor after the collapse.
+  for (let t = 0; t <= 8000; t += 16) c.updateSample({ tMs: t, raw: grooveRaw, ...steadyGroove });
+  const collapse = { density: 1.2, regularity: 0.2, novLow: 0.2, bpm: 128 as number | null, cell: cell(1, 1) };
+  const pulses: number[] = [];
+  for (let t = 8016; t <= 22000; t += 16) {
+    const q = c.updateSample({ tMs: t, raw: { low: 0.05, mid: 0.12, high: 0.04 }, ...collapse });
+    if (q && q.cueKind === "groove-pulse") pulses.push(t);
+  }
+  assert.equal(c.inBreakdown, true, "the drop stayed open");
+  assert.equal(pulses.length, 0, "no filler while the breakdown is open (a 12s window elapsed)");
+
+  const fresh = new ContentAnalyzer();
+  fresh.setPace("fast");
+  const cues: ContentCue[] = [];
+  for (let t = 0; t <= 20000; t += 16) {
+    const q = fresh.updateSample({ tMs: t, raw: grooveRaw, ...steadyGroove });
+    if (q) cues.push(q);
+  }
+  assert.equal(cues.length, 0, "no real detection → no cue at all (filler never opens the set)");
+});
+
+test("M4.9 pace survives reset (Start/Recalibrate must not erase the operator's pace)", () => {
+  const c = new ContentAnalyzer();
+  c.setPace("fast");
+  c.reset();
+  assert.equal(c.state().pace, "fast");
+  assert.equal(c.state().musicPresent, false);
+  assert.equal(c.state().lowClipping, false);
+  assert.equal(c.state().clipFrac, 0);
 });
 
 // ── decision-layer hooks ────────────────────────────────────────────────────

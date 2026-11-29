@@ -4,7 +4,8 @@
 
 import {
   isParamMsg, isComposition, connectedValue, columnConnectPath, clipConnectPath, layerClearPath, paramByIdPath,
-  type WsComposition, type WsColumn, type WsLayer, type WsParamMsg,
+  paramSetMsg, paramSubscribeMsg, paramUnsubscribeMsg, deckSelectPath,
+  type WsComposition, type WsColumn, type WsLayer, type WsClip, type WsDeck, type WsParamMsg,
 } from "./src/protocol.ts";
 import { parseManifest, planSync, manifestClipAt, ENERGIES, MOTIONS, type Manifest } from "./src/manifest.ts";
 import {
@@ -15,6 +16,12 @@ import {
 } from "./src/mapping.ts";
 import { sanitizeSession, type BatchTrainResult, type CapturePair } from "./src/capture.ts";
 import { ExternalLaunchDetector } from "./src/external-detect.ts";
+import {
+  activeDeckOf, collectSubscriptionPlan, diffSubscriptions, isClipNonEmpty,
+  ColumnDeckPool, DECK_RANGES_STORAGE_KEY, sanitizeDeckRanges,
+  type DeckRange, type SubTarget,
+} from "./src/deck-pool.ts";
+import { MotorController, MOTOR_STORAGE_KEY, discoverMotorParams, type MotorChannel, type MotorEnvelopeKind } from "./src/motor.ts";
 import { Watchdog } from "./src/watchdog.ts";
 import { startMicPipeline, startSystemAudioPipeline, stopMicPipeline, BandSampler, type AudioPipeline } from "./src/audio.ts";
 import { bandEnergies as bandEnergiesRaw, FFT_SIZE } from "./src/dsp.ts";
@@ -27,7 +34,7 @@ import { cartoonFlySource } from "./src/flyrig.ts";
 import { cellIdx, idxCell, type Decision, type MasterMode, type TriggerMode, type CellCandidate } from "./src/decision.ts";
 import { cellLabel, type DetectorState, type GridCell } from "./src/detector.ts";
 import type { WorkerInMsg } from "./src/decision.worker.ts";
-import type { SemanticFrame, ContentState } from "./src/content.ts";
+import type { SemanticFrame, ContentState, PaceMode } from "./src/content.ts";
 
 const HOST = "127.0.0.1";
 const PORT_OVERRIDE = new URLSearchParams(location.search).get("port");
@@ -35,6 +42,9 @@ const PORT_OVERRIDE = new URLSearchParams(location.search).get("port");
 const BRAIN_STORAGE_KEY = "flyvj.mb.v1";
 const DEMO_STORAGE_KEY = "flyvj.demo.v1";
 const CAPTURE_STORAGE_KEY = "flyvj.capture.v1";
+const TRIGGER_MODE_STORAGE_KEY = "flyvj.triggerMode.v1";
+const PACE_STORAGE_KEY = "flyvj.pace.v1";
+const SPARSE_GRID_STORAGE_KEY = "flyvj.sparseGrid.v1";
 
 const statusEl = document.getElementById("status")!;
 const gridEl = document.getElementById("grid")!;
@@ -68,10 +78,31 @@ const c1TextEl = document.getElementById("c1-text")!;
 const c1TagEl = document.getElementById("c1-tag")!;
 const btnDiagAudio = document.getElementById("btn-diag-audio") as HTMLButtonElement;
 const diagStatusEl = document.getElementById("diag-status")!;
+const clipWarnEl = document.getElementById("clip-warn")!;
 
 // Phase 1 bind controls
 const btnBindMode = document.getElementById("btn-bind-mode") as HTMLButtonElement;
 const bindSlotSelect = document.getElementById("bind-slot-select") as HTMLSelectElement;
+
+// M4.9 pace toggle
+const paceGroupEl = document.getElementById("pace-group")!;
+
+// M4.9 deck bar
+const deckPillsEl = document.getElementById("deck-pills")!;
+const btnSyncDeck = document.getElementById("btn-sync-deck") as HTMLButtonElement;
+const btnSparseGrid = document.getElementById("btn-sparse-grid") as HTMLButtonElement;
+const rangeMinEl = document.getElementById("range-min") as HTMLInputElement;
+const rangeMaxEl = document.getElementById("range-max") as HTMLInputElement;
+const btnRangeAll = document.getElementById("btn-range-all") as HTMLButtonElement;
+const deckPoolInfoEl = document.getElementById("deck-pool-info")!;
+const gridNoticeEl = document.getElementById("grid-notice")!;
+
+// M4.9 motor panel
+const motorPanelEl = document.getElementById("motor-panel")!;
+const motorSummaryEl = document.getElementById("motor-summary")!;
+const motorListEl = document.getElementById("motor-list")!;
+const btnMotorArm = document.getElementById("btn-motor-arm") as HTMLButtonElement;
+const btnMotorToggle = document.getElementById("btn-motor-toggle") as HTMLButtonElement;
 
 // Phase 2 M4.6 Capture Bar elements
 const btnRec = document.getElementById("btn-rec") as HTMLButtonElement;
@@ -80,9 +111,7 @@ const btnRollback = document.getElementById("btn-rollback") as HTMLButtonElement
 const btnClearRec = document.getElementById("btn-clear-rec") as HTMLButtonElement;
 const recStatusEl = document.getElementById("rec-status")!;
 
-type ParamTarget =
-  | { kind: "clip"; layer: number; col: number }
-  | { kind: "column"; col: number };
+type ParamTarget = SubTarget;
 
 const live = new Map<number, unknown>();
 const paramIdToTarget = new Map<number, ParamTarget>();
@@ -90,6 +119,69 @@ const clipCellEls = new Map<string, HTMLElement>();
 const colCellEls = new Map<number, HTMLElement[]>();
 const lastPhysicalBySlot = new Map<number, string>();
 const externalDetector = new ExternalLaunchDetector(1500);
+
+// M4.9 multi-deck state
+const columnDeckPool = new ColumnDeckPool();
+const subscribedIds = new Set<number>();
+const motorController = new MotorController();
+const motorRowEls = new Map<string, { row: HTMLElement; bar: HTMLElement; val: HTMLElement; takeover: HTMLButtonElement }>();
+let deckRanges: Record<string, DeckRange> = loadDeckRanges();
+let showOnlyNonEmptyCols = loadSparseGridPref();
+let activeColsCache: number[] = [];
+let displayCols: number[] = [];
+let deckRefreshTimer: number | null = null;
+let deckRefreshInFlight = false;
+let lastPhysicalCol: number | null = null;
+let lastDropPulseAt = -1e9;
+let softGraceUntilMs = -1e9;
+let lastGraceSetAtMs = -1e9;
+let clipWarnOverride: boolean | null = null;
+let lastMotorWritesForTest: { paramId: number; key: string; value: number; kind: string }[] = [];
+let motorPanelExpanded = false;
+
+const SOFT_GRACE_MS = 10_000;
+const SOFT_GRACE_BURST_MS = 500;
+
+function loadDeckRanges(): Record<string, DeckRange> {
+  try {
+    const raw = localStorage.getItem(DECK_RANGES_STORAGE_KEY);
+    if (!raw) return {};
+    return sanitizeDeckRanges(JSON.parse(raw));
+  } catch { /* corrupt deck ranges — fallback to no range */ }
+  return {};
+}
+
+function saveDeckRanges(): void {
+  try { localStorage.setItem(DECK_RANGES_STORAGE_KEY, JSON.stringify(deckRanges)); }
+  catch (err) { logLine(`deck ranges persist FAILED: ${(err as Error).message}`, true); }
+}
+
+function loadSparseGridPref(): boolean {
+  try {
+    const raw = localStorage.getItem(SPARSE_GRID_STORAGE_KEY);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch { /* corrupt pref — default */ }
+  return true;
+}
+
+function saveSparseGridPref(): void {
+  try { localStorage.setItem(SPARSE_GRID_STORAGE_KEY, showOnlyNonEmptyCols ? "true" : "false"); }
+  catch (err) { logLine(`sparse grid pref persist FAILED: ${(err as Error).message}`, true); }
+}
+
+function loadMotorPrefs(): unknown {
+  try {
+    const raw = localStorage.getItem(MOTOR_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch { /* corrupt motor prefs — fallback to defaults */ }
+}
+
+function saveMotorPrefs(): void {
+  try { localStorage.setItem(MOTOR_STORAGE_KEY, JSON.stringify(motorController.exportPrefs())); }
+  catch (err) { logLine(`motor prefs persist FAILED: ${(err as Error).message}`, true); }
+}
 
 let composition: WsComposition | null = null;
 let manifest: Manifest | null = null;
@@ -479,6 +571,18 @@ let lastSemantic: SemanticFrame | null = null;
 let lastContent: ContentState | null = null;
 let semanticWorker: Worker | null = null;
 
+function renderClipWarn(): void {
+  const clipping = clipWarnOverride ?? (lastContent?.lowClipping ?? false);
+  if (!clipping) {
+    clipWarnEl.hidden = true;
+    clipWarnEl.textContent = "";
+    return;
+  }
+  const frac = Math.round((lastContent?.clipFrac ?? 1) * 100);
+  clipWarnEl.hidden = false;
+  clipWarnEl.textContent = `爆咪削頂（${frac}%）— 建議將 Windows 咪音量調低至 25–40%，已自動補用中／高頻捉拍`;
+}
+
 function renderC1Strip(): void {
   c1DotEl.className = yamnetStatus === "ready" ? "ready" : yamnetStatus === "error" ? "error" : "";
   if (yamnetStatus === "loading") {
@@ -507,13 +611,34 @@ function renderC1Strip(): void {
     text += tags.length ? ` · ${tags.join(" ")}` : "";
     c1TextEl.textContent = text;
   }
-  if (lastContent && (lastContent.inBreakdown || lastContent.hiHatActive || lastContent.vocalActive) && yamnetStatus === "ready") {
-    c1TagEl.textContent = [lastContent.inBreakdown ? "BREAKDOWN" : "", lastContent.hiHatActive ? "HI-HAT" : "", lastContent.vocalActive ? "VOCAL" : ""].filter(Boolean).join(" ");
-    c1TagEl.className = "active";
-  } else {
-    c1TagEl.textContent = "";
-    c1TagEl.className = "";
+  renderC1Tags();
+  renderClipWarn();
+}
+
+/** M4.9 Music Gate + structure chips: one quiet chip row, no colour noise. */
+function renderC1Tags(): void {
+  const chips: { text: string; cls: string }[] = [];
+  if (lastContent) {
+    chips.push(lastContent.musicPresent
+      ? { text: "音樂中", cls: "c1-chip music" }
+      : { text: "靜音/人聲 HOLD", cls: "c1-chip silence" });
+    if (lastContent.inBreakdown) chips.push({ text: "BREAKDOWN", cls: "c1-chip" });
+    if (lastContent.hiHatActive) chips.push({ text: "HI-HAT", cls: "c1-chip" });
+    if (lastContent.vocalActive) chips.push({ text: "VOCAL", cls: "c1-chip" });
+    if (lastContent.lowClipping) chips.push({ text: "clip", cls: "c1-chip clip" });
   }
+  c1TagEl.replaceChildren();
+  if (chips.length === 0) {
+    c1TagEl.className = "";
+    return;
+  }
+  for (const chip of chips) {
+    const span = document.createElement("span");
+    span.className = chip.cls;
+    span.textContent = chip.text;
+    c1TagEl.appendChild(span);
+  }
+  c1TagEl.className = "active";
 }
 
 function spawnSemanticWorker(): void {
@@ -630,7 +755,36 @@ async function initDevDiag(): Promise<void> {
 }
 
 let masterMode: MasterMode = "AUTO";
-let triggerMode: TriggerMode = "clip";
+
+function loadTriggerMode(): TriggerMode {
+  try {
+    const raw = localStorage.getItem(TRIGGER_MODE_STORAGE_KEY);
+    if (raw === "clip" || raw === "column") return raw;
+  } catch { /* corrupt pref — default */ }
+  return "column";
+}
+
+function saveTriggerMode(): void {
+  try { localStorage.setItem(TRIGGER_MODE_STORAGE_KEY, triggerMode); }
+  catch (err) { logLine(`trigger mode persist FAILED: ${(err as Error).message}`, true); }
+}
+
+function loadPace(): PaceMode {
+  try {
+    const raw = localStorage.getItem(PACE_STORAGE_KEY);
+    if (raw === "slow" || raw === "medium" || raw === "fast") return raw;
+  } catch { /* corrupt pref — default */ }
+  return "medium";
+}
+
+function savePace(): void {
+  try { localStorage.setItem(PACE_STORAGE_KEY, pace); }
+  catch (err) { logLine(`pace persist FAILED: ${(err as Error).message}`, true); }
+}
+
+/** M4.9 default: whole-column launch (the deck pool drives the physical column). */
+let triggerMode: TriggerMode = loadTriggerMode();
+let pace: PaceMode = loadPace();
 let learnCount = 0;
 
 interface HumanDemoEntry {
@@ -761,13 +915,16 @@ function journal(d: Decision) {
   while (decisionJournal.length > 200) decisionJournal.shift();
   const el = document.createElement("div");
   el.className = d.kind === "trigger" ? "h-trig" : "h-hold";
-  el.textContent = `[${new Date(wall).toLocaleTimeString()}] ${d.kind === "trigger" ? `TRIGGER L${d.layer}C${d.column}` : "HOLD"} · conf ${d.confidence.toFixed(2)} · ${d.reason}`;
+  const label = d.kind === "trigger"
+    ? (d.layer ? `TRIGGER L${d.layer}C${d.column}` : `TRIGGER C${d.column}`)
+    : "HOLD";
+  el.textContent = `[${new Date(wall).toLocaleTimeString()}] ${label} · conf ${d.confidence.toFixed(2)} · ${d.reason}`;
   historyEl.prepend(el);
   while (historyEl.childElementCount > 40) historyEl.lastElementChild!.remove();
   sendDiagEvent({
     kind: "decision", wall, tMs: d.tMs, decisionKind: d.kind,
     cell: d.cell ? cellLabel(d.cell) : null,
-    physical: d.layer && d.column ? { layer: d.layer, col: d.column } : null,
+    physical: { layer: d.layer ?? 0, col: d.column ?? 0 },
     confidence: +d.confidence.toFixed(3), reason: d.reason,
     source: d.source ?? "auto", mode: masterMode,
   });
@@ -811,7 +968,16 @@ function renderMaster() {
   masterModeEl.className = masterMode;
   btnAuto.className = masterMode === "AUTO" ? "active-auto" : "";
   btnHold.className = masterMode === "HOLD" ? "active-hold" : "";
-  btnTMode.textContent = triggerMode === "clip" ? "TRIGGER: CLIP（9 選 1）" : "TRIGGER: COLUMN（舊）";
+  btnTMode.textContent = triggerMode === "clip" ? "TRIGGER: CLIP（單格 9 選 1）" : "TRIGGER: COLUMN（全列輪播）";
+  renderPaceGroup();
+}
+
+/** M4.9 pace pills — the active one is a surface step, not a glow. */
+function renderPaceGroup(): void {
+  for (const btn of Array.from(paceGroupEl.querySelectorAll<HTMLButtonElement>("button[data-pace]"))) {
+    btn.classList.toggle("active", btn.dataset.pace === pace);
+    btn.setAttribute("aria-pressed", btn.dataset.pace === pace ? "true" : "false");
+  }
 }
 
 function renderDetectorState(s: DetectorState) {
@@ -839,6 +1005,7 @@ if (worker) {
   worker.onmessage = (e: MessageEvent<WorkerOutMsg>) => {
     const m = e.data;
     if (m.kind === "dropPulse") {
+      lastDropPulseAt = performance.now();
       viewport.fireDropPulse();
       return;
     }
@@ -903,10 +1070,12 @@ if (worker) {
     }
     if (m.kind === "state") {
       masterMode = m.mode;
-      triggerMode = m.triggerMode;
       perf.workerComputeMaxMs = m.computeMaxMs;
       learnCount = m.learnCount;
       lastContent = m.content ?? null;
+      // The main frame owns triggerMode / pace (persisted operator choices); a worker that
+      // drifted (fresh worker, stale message) is pushed back into sync.
+      if (m.triggerMode !== triggerMode) postWorker({ type: "setTriggerMode", mode: triggerMode });
       renderMaster();
       renderDetectorState(m.state);
       renderC1Strip();
@@ -914,14 +1083,17 @@ if (worker) {
       return;
     }
     if (m.kind === "decision") {
-      triggerMode = m.triggerMode;
       const d = m.decision;
-      renderTicker(d);
-      renderCandidates(d);
-      journal(d);
+      let displayD = d;
       if (d.kind === "trigger" && d.cell) {
-        fireDecision(d.cell, "auto");
+        const fired = fireDecision(d.cell, "auto");
+        displayD = fired
+          ? { ...d, layer: triggerMode === "column" ? null : fired.layer, column: fired.col }
+          : d;
       }
+      renderTicker(displayD);
+      renderCandidates(displayD);
+      journal(displayD);
     }
   };
   worker.onerror = (e) => logLine(`decision worker error: ${e.message}`, true);
@@ -987,12 +1159,27 @@ function fireDecision(cell: GridCell, source: "auto" | "override"): PhysicalClip
     } else {
       logLine(`${source} decision ${cellLabel(cell)} → L${phys.layer}C${phys.col} — Arena state offline; trigger skipped`, true);
     }
-  } else {
-    const col = composition?.columns?.[phys.col - 1];
-    if (col) triggerColumn(col.id, phys.col, source);
-    else logLine(`${source} decision col ${phys.col} — Arena not connected; trigger skipped`, true);
+    return phys;
   }
-  return phys;
+
+  // M4.9 COLUMN mode: the deck pool owns the physical column so the auto-advance never
+  // repeats; an operator override keeps the semantic column when that column has content.
+  const physCol = source === "auto"
+    ? columnDeckPool.next()
+    : (activeColsCache.includes(cell.col) ? cell.col : (columnDeckPool.next() ?? cell.col));
+  if (physCol === null) {
+    logLine(`${source} decision ${cellLabel(cell)} — 輪播池冇可播嘅列（empty deck）`, true);
+    return null;
+  }
+  const col = composition?.columns?.[physCol - 1];
+  if (!col) {
+    logLine(`${source} decision col ${physCol} — Arena not connected; trigger skipped`, true);
+    return null;
+  }
+  columnDeckPool.notePlayed(physCol);
+  lastPhysicalCol = physCol;
+  triggerColumn(col.id, physCol, source);
+  return { layer: phys.layer, col: physCol };
 }
 
 function triggerPhysicalClip(phys: PhysicalClipRef, source: "auto" | "override" | "manual" = "manual"): void {
@@ -1146,6 +1333,7 @@ for (let i = 1; i <= 9; i++) {
 
 btnTMode.onclick = () => {
   triggerMode = triggerMode === "clip" ? "column" : "clip";
+  saveTriggerMode();
   postWorker({ type: "setTriggerMode", mode: triggerMode });
   renderMaster();
   logLine(`trigger mode → ${triggerMode}`);
@@ -1239,6 +1427,100 @@ btnDiagAudio.onclick = () => {
   else startAudioDiag();
 };
 
+// ── M4.9 deck bar + motor panel + pace wiring ───────────────────────────────
+for (const btn of Array.from(paceGroupEl.querySelectorAll<HTMLButtonElement>("button[data-pace]"))) {
+  btn.onclick = () => {
+    const next = btn.dataset.pace as PaceMode | undefined;
+    if (!next) return;
+    pace = next;
+    savePace();
+    postWorker({ type: "setPace", pace: next });
+    renderPaceGroup();
+    logLine(`節奏 → ${next}`);
+  };
+}
+
+btnSyncDeck.onclick = () => {
+  void refreshCompositionFromRest(0);
+  logLine("同步疊 — 重新讀取 Arena 狀態");
+};
+
+btnSparseGrid.onclick = () => {
+  showOnlyNonEmptyCols = !showOnlyNonEmptyCols;
+  saveSparseGridPref();
+  renderDeckBar();
+  buildGridDom();
+  logLine(showOnlyNonEmptyCols ? "格仔：只顯示有片列" : "格仔：顯示全部分頁");
+};
+
+const applyRangeInputs = (): void => {
+  const minRaw = rangeMinEl.value.trim();
+  const maxRaw = rangeMaxEl.value.trim();
+  const minCol = minRaw === "" ? null : Math.max(1, Math.floor(Number(minRaw)));
+  const maxCol = maxRaw === "" ? null : Math.max(1, Math.floor(Number(maxRaw)));
+  const deckId = columnDeckPool.deckId;
+  const key = deckId === null ? "default" : String(deckId);
+  deckRanges = { ...deckRanges, [key]: { minCol, maxCol } };
+  saveDeckRanges();
+  columnDeckPool.setRange({ minCol, maxCol });
+  renderDeckBar();
+  logLine(`列範圍 → ${minCol ?? "起"} – ${maxCol ?? "終"}`);
+};
+
+rangeMinEl.onchange = applyRangeInputs;
+rangeMaxEl.onchange = applyRangeInputs;
+
+btnRangeAll.onclick = () => {
+  rangeMinEl.value = "";
+  rangeMaxEl.value = "";
+  applyRangeInputs();
+  logLine("列範圍 → 全疊");
+};
+
+btnMotorArm.onclick = () => {
+  const armed = !motorController.isArmed();
+  motorController.setArmed(armed);
+  renderMotorPanel();
+  logLine(armed ? "MOTOR 已解鎖 — 20Hz 參數推動開始" : "MOTOR 已鎖回待命");
+};
+
+btnMotorToggle.onclick = () => {
+  motorPanelExpanded = !motorPanelExpanded;
+  renderMotorPanel();
+};
+
+// 20 Hz motor loop — the controller does the clamping, the strobe cap and the takeover
+// latch; this loop only feeds it the current audio context and ships the writes.
+window.setInterval(() => {
+  const now = performance.now();
+  const energy = bands.low + bands.mid + bands.high;
+  const writes = motorController.tick({
+    nowMs: now,
+    musicPresent: lastContent?.musicPresent ?? false,
+    holdMode: masterMode === "HOLD",
+    energy: Math.min(1, energy),
+    buildupScore: detectorState?.buildupScore ?? 0,
+    hiHatActive: lastContent?.hiHatActive ?? false,
+    dropPulseAgeMs: lastDropPulseAt > -1e8 ? now - lastDropPulseAt : -1,
+  });
+  if (writes.length === 0) return;
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    for (const w of writes) {
+      ws.send(paramSetMsg(w.paramId, w.kind === "bypass" ? w.value >= 0.5 : w.value));
+    }
+  }
+  lastMotorWritesForTest.push(...writes.map((w) => ({
+    paramId: w.paramId, key: w.key, value: w.value, kind: w.kind,
+  })));
+  if (lastMotorWritesForTest.length > 200) lastMotorWritesForTest.splice(0, lastMotorWritesForTest.length - 200);
+}, 50);
+
+// Panel values refresh at ~7 Hz — enough to read, cheap enough to stay out of the way.
+window.setInterval(() => {
+  if (!motorPanelExpanded) return;
+  refreshMotorValues();
+}, 150);
+
 // HUD loop (rAF)
 let lastSampleT = performance.now();
 function hudTick() {
@@ -1303,6 +1585,7 @@ function forceReconnect() {
   arenaCols = 3;
   live.clear();
   paramIdToTarget.clear();
+  resetSubscriptionState();
   externalDetector.reset();
   updateAttachBadge();
   buildGridDom();
@@ -1413,36 +1696,67 @@ function updateGridLiveState(): void {
     }
     return;
   }
-  for (let c = 1; c <= arenaCols; c++) {
+  // Iterate the DOM maps, not 1..arenaCols — the sparse grid only renders the columns
+  // that carry content, so most of a 256-column composition is simply not in the DOM.
+  for (const [c, els] of colCellEls) {
     const col = composition.columns[c - 1];
     const colOn = !!col && columnConnected(col);
-    const els = colCellEls.get(c);
-    if (els) {
-      for (const el of els) el.classList.toggle("col-on", colOn);
-    }
+    for (const el of els) el.classList.toggle("col-on", colOn);
   }
-  for (let r = 1; r <= arenaRows; r++) {
+  for (const [key, el] of clipCellEls) {
+    const sep = key.indexOf(":");
+    const r = Number(key.slice(0, sep));
+    const c = Number(key.slice(sep + 1));
     const layer = composition.layers[r - 1];
-    for (let c = 1; c <= arenaCols; c++) {
-      const el = clipCellEls.get(`${r}:${c}`);
-      if (!el) continue;
-      const liveOn = !!layer && clipConnected(layer, c - 1);
-      el.classList.toggle("connected", liveOn);
-    }
+    el.classList.toggle("connected", !!layer && clipConnected(layer, c - 1));
   }
 }
 
+/** Columns actually rendered in the grid (sparse by default, full on demand). */
+function computeDisplayCols(): number[] {
+  if (!showOnlyNonEmptyCols) {
+    const all: number[] = [];
+    for (let c = 1; c <= arenaCols; c++) all.push(c);
+    return all;
+  }
+  if (activeColsCache.length > 0) return [...activeColsCache];
+  const fallback: number[] = [];
+  for (let c = 1; c <= Math.min(8, arenaCols); c++) fallback.push(c);
+  return fallback;
+}
+
 function buildGridDom(): void {
-  gridEl.innerHTML = "";
+  gridEl.replaceChildren();
   clipCellEls.clear();
   colCellEls.clear();
-  gridEl.style.setProperty("--arena-cols", String(arenaCols));
+  displayCols = computeDisplayCols();
+  gridEl.style.setProperty("--arena-cols", String(displayCols.length));
 
-  gridEl.appendChild(mkHead(`L${arenaRows}..1 × C${arenaCols}`));
-  for (let c = 1; c <= arenaCols; c++) {
+  // Sparse view: the deck may carry content in 18 of 256 columns — the grid shows the
+  // content columns, the notice explains the empty case instead of a blank table.
+  const deckEmpty = composition !== null && activeColsCache.length === 0;
+  gridNoticeEl.hidden = !deckEmpty;
+  if (deckEmpty) {
+    gridNoticeEl.textContent = "此疊冇任何有片嘅列 — 撳「全疊」或關閉「只顯示有片列」睇全部 256 欄";
+  }
+
+  gridEl.appendChild(mkHead(`L${arenaRows}..1 × C${displayCols.length}`));
+  for (const c of displayCols) {
     const col = composition?.columns?.[c - 1];
-    const colName = col?.name?.value?.trim() || (c <= MOTIONS.length ? MOTIONS[c - 1] : `C${c}`);
-    gridEl.appendChild(mkHead(colName));
+    const realName = col?.name?.value?.trim() ?? "";
+    const label = realName || (c <= MOTIONS.length ? MOTIONS[c - 1] : `C${c}`);
+    const head = mkHead("");
+    head.classList.add("col-head");
+    const title = document.createElement("span");
+    title.className = "col-title";
+    title.textContent = label;
+    title.title = realName || label;
+    const badge = document.createElement("span");
+    badge.className = "col-badge";
+    badge.textContent = `C${c}`;
+    head.appendChild(title);
+    head.appendChild(badge);
+    gridEl.appendChild(head);
     colCellEls.set(c, []);
   }
 
@@ -1478,21 +1792,26 @@ function buildGridDom(): void {
     rowHead.appendChild(roleBtn);
     gridEl.appendChild(rowHead);
 
-    for (let c = 1; c <= arenaCols; c++) {
+    for (const c of displayCols) {
       const phys: PhysicalClipRef = { layer: r, col: c };
       const mClip = manifestClipAt(manifest, r, c);
-      const arenaName = layer?.clips?.[c - 1]?.name?.value ?? "(no state)";
-      const nameMismatch = mClip && arenaName !== mClip.name && arenaName !== "(no state)";
+      const clip = layer?.clips?.[c - 1];
+      const arenaName = clip?.name?.value?.trim() ?? "";
+      const nonEmpty = isClipNonEmpty(clip);
+      const nameMismatch = mClip && arenaName && arenaName !== mClip.name;
+
       const explicitSlots = slotsForPhysical(mappingConfig, phys);
       const isSelectedTarget = bindMode && explicitSlots.includes(selectedBindSlot);
 
       const cellEl = document.createElement("div");
-      cellEl.className = "cell" + (isSelectedTarget ? " bind-target" : "");
+      cellEl.className = "cell" + (isSelectedTarget ? " bind-target" : "") + (nonEmpty ? "" : " empty");
       cellEl.dataset.layer = String(r);
       cellEl.dataset.col = String(c);
 
-      const primaryName = mClip?.name ?? (arenaName !== "(no state)" ? arenaName : `L${r}C${c}`);
-      const subName = mClip ? `arena: ${arenaName}${nameMismatch ? " ⚠" : ""}` : `L${r}C${c}`;
+      // Real Arena content wins over the manifest — the operator needs to see what is
+      // actually loaded, not what was planned.
+      const primaryName = arenaName || (nonEmpty ? `L${r}C${c}` : "空");
+      const subName = `L${r}C${c}`;
 
       const nameEl = document.createElement("span");
       nameEl.className = "cell-name";
@@ -1524,8 +1843,8 @@ function buildGridDom(): void {
       if (badgesWrap.childElementCount > 0) cellEl.appendChild(badgesWrap);
 
       cellEl.title = mClip
-        ? `L${r}×C${c} · ${mClip.source}`
-        : `L${r}×C${c} (${arenaName})`;
+        ? `L${r}×C${c} · ${mClip.source}${nameMismatch ? ` ⚠ manifest「${mClip.name}」唔同` : ""}`
+        : `L${r}×C${c} (${arenaName || "空"})`;
 
       cellEl.onclick = () => {
         if (bindMode) {
@@ -1551,36 +1870,359 @@ function triggerColumn(colId: number, n: number, source: "manual" | "auto" | "ov
   externalDetector.markSelfFiredColumn(n, performance.now());
   if (!ws || ws.readyState !== WebSocket.OPEN) { logLine(`cannot trigger col ${n} (${source}): socket not open`, true); return; }
   ws.send(JSON.stringify({ action: "trigger", parameter: columnConnectPath(colId) }));
+  sendDiagEvent({
+    kind: "arena-exec", wall: Date.now(), tMs: +songNow().toFixed(1),
+    physical: { layer: 0, col: n }, source, stage: "fired",
+  });
   logLine(`TRIGGER column ${n} (${source})`);
   watchdog.expectEcho();
 }
 
-function subscribeAll(comp: WsComposition) {
+/**
+ * M4.9 unified composition apply — the single entry point for every source of Arena state
+ * (WS `isComposition`, REST refresh after a deck switch, and the offline mock helpers).
+ * Keeps the sparse 6×256 subscription set, the motor channel discovery and the deck pool
+ * in sync with whatever composition is current.
+ */
+function applyComposition(comp: WsComposition): void {
+  composition = comp;
+  arenaRows = comp.layers.length || 3;
+  arenaCols = comp.columns.length || 3;
+  mappingConfig = ensureLayerRoles(mappingConfig, arenaRows);
+  saveMappingToStorage(mappingConfig);
+
+  const discovered = discoverMotorParams(comp, mappingConfig);
+  motorController.setChannels(discovered);
+  motorController.applyPrefs(loadMotorPrefs());
+
+  // Only the primary param id goes into the plan — subscribing a bypass id too would let
+  // our own bypass echo steal the channel back from the motor.
+  const motorIds = discovered.map((ch) => ({ id: ch.id, key: ch.key }));
+  const plan = collectSubscriptionPlan(comp, mappingConfig, motorIds);
+  activeColsCache = [...plan.activeCols];
+
   paramIdToTarget.clear();
-  const ids: number[] = [];
-  for (let c = 0; c < comp.columns.length; c++) {
-    const col = comp.columns[c];
-    const pid = col.connected?.id;
-    if (pid !== undefined) {
-      paramIdToTarget.set(pid, { kind: "column", col: c + 1 });
-      ids.push(pid);
+  for (const [id, target] of plan.targets) paramIdToTarget.set(id, target);
+
+  const diff = diffSubscriptions(subscribedIds, plan.ids);
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    for (const id of diff.toUnsubscribe) ws.send(paramUnsubscribeMsg(id));
+    for (const id of diff.toSubscribe) ws.send(paramSubscribeMsg(id));
+  }
+  for (const id of diff.toUnsubscribe) {
+    subscribedIds.delete(id);
+    live.delete(id);
+  }
+  for (const id of diff.toSubscribe) subscribedIds.add(id);
+  externalDetector.pruneExcept(subscribedIds);
+
+  // Hydrate the newly subscribed connection states so the first external rising edge is
+  // detected against the real Arena state instead of an assumed "Empty".
+  for (const id of diff.toSubscribe) {
+    const target = plan.targets.get(id);
+    if (target?.kind === "clip") {
+      const clip = comp.layers[target.layer - 1]?.clips?.[target.col - 1];
+      externalDetector.hydrate(id, connectedValue(clip?.connected?.value));
+    } else if (target?.kind === "column") {
+      const col = comp.columns[target.col - 1];
+      externalDetector.hydrate(id, connectedValue(col?.connected?.value));
     }
   }
-  for (let r = 0; r < comp.layers.length; r++) {
-    const clips = comp.layers[r].clips ?? [];
-    for (let c = 0; c < clips.length; c++) {
-      const clip = clips[c];
-      const pid = clip.connected?.id;
-      if (pid !== undefined) {
-        paramIdToTarget.set(pid, { kind: "clip", layer: r + 1, col: c + 1 });
-        externalDetector.hydrate(pid, connectedValue(clip.connected?.value));
-        ids.push(pid);
-      }
+
+  const activeDeck = activeDeckOf(comp);
+  columnDeckPool.setDeck(
+    activeDeck?.id ?? null,
+    plan.activeCols,
+    activeDeck ? deckRanges[String(activeDeck.id)] : undefined,
+  );
+  // Pre-fill the shuffle bag so an external launch can actually evict its column from
+  // the cycle (notePlayed) instead of landing on an empty bag.
+  if (columnDeckPool.bag.length === 0) columnDeckPool.setRange(columnDeckPool.range);
+
+  renderDeckBar();
+  renderMotorPanel();
+  updateAttachBadge();
+  buildGridDom();
+}
+
+/**
+ * M4.9 deck bar — one pill per Arena deck, the column-range filter and the pool size.
+ * The pool counter is the operator's answer to "how many columns will actually rotate".
+ */
+function renderDeckBar(): void {
+  const decks = composition?.decks ?? [];
+  const activeId = composition ? activeDeckOf(composition)?.id ?? null : null;
+  deckPillsEl.replaceChildren();
+  if (decks.length === 0) {
+    const span = document.createElement("span");
+    span.className = "deck-label";
+    span.textContent = "未有疊資料";
+    deckPillsEl.appendChild(span);
+  } else {
+    decks.forEach((d, i) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "deck-pill" + (d.id === activeId ? " active" : "");
+      btn.textContent = d.name?.value?.trim() || `Deck ${i + 1}`;
+      btn.title = `切去疊 ${i + 1}：${d.name?.value ?? ""}`;
+      btn.onclick = () => { selectDeck(d.id); };
+      deckPillsEl.appendChild(btn);
+    });
+  }
+
+  const st = columnDeckPool.getState();
+  deckPoolInfoEl.textContent = `輪播池 ${st.activeCount}/${columnDeckPool.activeCols.length} 列`;
+
+  const range = columnDeckPool.range;
+  rangeMinEl.value = range.minCol === null ? "" : String(range.minCol);
+  rangeMaxEl.value = range.maxCol === null ? "" : String(range.maxCol);
+
+  btnSparseGrid.textContent = showOnlyNonEmptyCols
+    ? `只顯示有片列 (${activeColsCache.length}/${arenaCols})`
+    : `顯示全部分頁 (${arenaCols})`;
+  btnSparseGrid.classList.toggle("active", showOnlyNonEmptyCols);
+}
+
+/** Switch decks in Arena, then pull the new composition so the pool follows. */
+function selectDeck(deckId: number): void {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ action: "trigger", parameter: deckSelectPath(deckId) }));
+    logLine(`切疊 → deck ${deckId}`);
+    void refreshCompositionFromRest(250);
+  } else {
+    logLine(`切疊失敗：socket 未開（deck ${deckId}）`, true);
+  }
+}
+
+const MOTOR_KIND_CHIP: Record<string, string> = {
+  "layer-fader": "FADER",
+  "effect-opacity": "FX",
+  "dashboard": "LINK",
+};
+
+const MOTOR_ENVELOPES: { value: MotorEnvelopeKind; label: string }[] = [
+  { value: "off", label: "關" },
+  { value: "energy", label: "能量" },
+  { value: "buildup", label: "疊起" },
+  { value: "drop-punch", label: "重拍" },
+  { value: "hihat", label: "碎拍" },
+];
+
+let motorRowsSignature = "";
+
+/**
+ * M4.9 motor panel — one row per motorisable Arena parameter. Every write is gated by
+ * the global ARM switch, the per-row enable and the safe range, so the panel is inert
+ * until the operator opts in.
+ */
+function renderMotorPanel(): void {
+  const channels = motorController.getChannels();
+  const armed = motorController.isArmed();
+  btnMotorArm.textContent = armed ? "Motor: ON" : "Motor: 關";
+  btnMotorArm.classList.toggle("armed", armed);
+  btnMotorArm.setAttribute("aria-pressed", armed ? "true" : "false");
+  btnMotorToggle.textContent = motorPanelExpanded ? "收起" : "展開";
+  btnMotorToggle.setAttribute("aria-expanded", motorPanelExpanded ? "true" : "false");
+  motorListEl.classList.toggle("collapsed", !motorPanelExpanded);
+
+  const enabledCount = channels.filter((c) => c.enabled).length;
+  motorSummaryEl.textContent = channels.length === 0
+    ? "預設待命 · 未偵測到可推嘅參數"
+    : `已偵測 ${channels.length} 條 · 啟用 ${enabledCount} 條 · ${armed ? "已解鎖" : "待命（未解鎖）"}`;
+
+  const signature = channels.map((c) => c.key).join("|");
+  if (signature !== motorRowsSignature) {
+    motorRowsSignature = signature;
+    motorRowEls.clear();
+    motorListEl.replaceChildren();
+    for (const ch of channels) {
+      motorListEl.appendChild(buildMotorRow(ch));
     }
   }
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  for (const id of ids) ws.send(JSON.stringify({ action: "subscribe", parameter: paramByIdPath(id) }));
-  logLine(`subscribed ${ids.length} params (${comp.columns.length} cols + ${comp.layers.length} layers)`);
+  refreshMotorValues();
+}
+
+function buildMotorRow(ch: MotorChannel): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "motor-row";
+
+  const enable = document.createElement("input");
+  enable.type = "checkbox";
+  enable.checked = ch.enabled;
+  enable.title = "啟用呢條參數";
+  enable.onchange = () => {
+    motorController.updateChannel(ch.key, { enabled: enable.checked });
+    saveMotorPrefs();
+    renderMotorPanel();
+  };
+  row.appendChild(enable);
+
+  const name = document.createElement("span");
+  name.className = "m-name";
+  name.textContent = ch.label;
+  name.title = `${ch.label} (${ch.key})`;
+  row.appendChild(name);
+
+  const chip = document.createElement("span");
+  chip.className = "m-chip" + (ch.kind === "effect-opacity" ? " fx" : ch.kind === "dashboard" ? " link" : "");
+  chip.textContent = MOTOR_KIND_CHIP[ch.kind] ?? "PARAM";
+  row.appendChild(chip);
+
+  if (ch.isStrobe) {
+    const strobe = document.createElement("span");
+    strobe.className = "m-chip strobe";
+    strobe.textContent = "400ms上限";
+    row.appendChild(strobe);
+  }
+
+  const env = document.createElement("select");
+  for (const opt of MOTOR_ENVELOPES) {
+    const o = document.createElement("option");
+    o.value = opt.value;
+    o.textContent = opt.label;
+    env.appendChild(o);
+  }
+  env.value = ch.envelope;
+  env.title = "包絡：驅動呢條參數嘅音樂特徵";
+  env.onchange = () => {
+    motorController.updateChannel(ch.key, { envelope: env.value as MotorEnvelopeKind });
+    saveMotorPrefs();
+  };
+  row.appendChild(env);
+
+  const range = document.createElement("input");
+  range.type = "range";
+  range.min = "0";
+  range.max = "1";
+  range.step = "0.01";
+  range.value = String(ch.safeMax);
+  range.title = "Safe Max — 呢條參數最多推到幾高";
+  range.oninput = () => {
+    const v = Number(range.value);
+    motorController.updateChannel(ch.key, { safeMax: v });
+    saveMotorPrefs();
+    refreshMotorValues();
+  };
+  row.appendChild(range);
+
+  const val = document.createElement("span");
+  val.className = "m-val";
+  val.textContent = `${Math.round(ch.safeMax * 100)}%`;
+  row.appendChild(val);
+
+  const barWrap = document.createElement("span");
+  barWrap.className = "m-bar";
+  const bar = document.createElement("i");
+  barWrap.appendChild(bar);
+  row.appendChild(barWrap);
+
+  const takeover = document.createElement("button");
+  takeover.type = "button";
+  takeover.className = "m-take";
+  takeover.textContent = "手控讓位";
+  takeover.title = "人手郁咗呢條參數 — 撳呢粒就還畀自動";
+  takeover.hidden = true;
+  takeover.onclick = () => {
+    motorController.rearmChannel(ch.key);
+    refreshMotorValues();
+    logLine(`motor ${ch.label} — 手控讓位`);
+  };
+  row.appendChild(takeover);
+
+  motorRowEls.set(ch.key, { row, bar, val, takeover });
+  return row;
+}
+
+/** Live values only — no DOM rebuild, so the panel never fights the 20 Hz loop. */
+function refreshMotorValues(): void {
+  const now = performance.now();
+  for (const ch of motorController.getChannels()) {
+    const els = motorRowEls.get(ch.key);
+    if (!els) continue;
+    const span = Math.max(0.0001, ch.safeMax - ch.safeMin);
+    const pct = Math.max(0, Math.min(100, ((ch.currentVal - ch.safeMin) / span) * 100));
+    els.bar.style.width = `${pct.toFixed(0)}%`;
+    els.val.textContent = `${Math.round(ch.safeMax * 100)}%`;
+    const takenOver = ch.overriddenUntil > now;
+    els.takeover.hidden = !takenOver;
+    els.row.classList.toggle("taken-over", takenOver);
+  }
+}
+
+/** Fetch the live composition over REST and re-apply it (deck switch / manual sync). */
+async function refreshCompositionFromRest(delayMs = 0): Promise<void> {
+  if (delayMs > 0) {
+    if (deckRefreshTimer !== null) window.clearTimeout(deckRefreshTimer);
+    deckRefreshTimer = window.setTimeout(() => {
+      deckRefreshTimer = null;
+      void refreshCompositionFromRest(0);
+    }, delayMs);
+    return;
+  }
+  if (deckRefreshInFlight) return;
+  deckRefreshInFlight = true;
+  try {
+    const res = await fetch(`${restBase()}/composition`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const j: unknown = await res.json();
+    if (!isComposition(j)) throw new Error("payload is not a composition");
+    applyComposition(j);
+    logLine("composition refreshed from REST");
+  } catch (err) {
+    logLine(`composition refresh FAILED: ${(err as Error).message}`, true);
+  } finally {
+    deckRefreshInFlight = false;
+  }
+}
+
+/** Cancel any pending deck refresh and drop the sparse subscription bookkeeping. */
+function resetSubscriptionState(): void {
+  subscribedIds.clear();
+  activeColsCache = [];
+  columnDeckPool.setDeck(null, [], undefined);
+  if (deckRefreshTimer !== null) {
+    window.clearTimeout(deckRefreshTimer);
+    deckRefreshTimer = null;
+  }
+  deckRefreshInFlight = false;
+}
+
+/**
+ * M4.9 soft grace: an external human launch in Arena yields to the operator for 10s
+ * WITHOUT locking the master into OVERRIDE. A whole-column click pushes one column
+ * update plus one update per clip in that column, so the burst is collapsed into a
+ * single grace window, a single log line and a single capture pair.
+ */
+function noteExternalLaunch(kind: "clip" | "column", layer: number, col: number): void {
+  const nowSong = songNow();
+  const sameBurst = nowSong - lastGraceSetAtMs < SOFT_GRACE_BURST_MS;
+  if (!sameBurst) {
+    lastGraceSetAtMs = nowSong;
+    softGraceUntilMs = nowSong + SOFT_GRACE_MS;
+    postWorker({ type: "softGrace", untilMs: softGraceUntilMs });
+  }
+  columnDeckPool.notePlayed(col);
+
+  if (kind === "clip") {
+    if (!sameBurst) logLine(`偵測到 Arena 外部換片 L${layer}C${col} · AUTO 暫避 ${SOFT_GRACE_MS / 1000}s`);
+    if (isRecording && !sameBurst) {
+      const mapped = physicalToSemantic({ layer, col }, mappingConfig);
+      postWorker({
+        type: "captureExternal",
+        physical: { layer, col },
+        semanticCell: mapped?.cell ?? null,
+        tMs: nowSong,
+        wall: Date.now(),
+      });
+    }
+    return;
+  }
+
+  if (!sameBurst) {
+    tickerEl.className = "hold";
+    tickerEl.textContent = `人手操作 C${col} · 暫避 10s 後自動接返`;
+    logLine(`人手操作 C${col} · 暫避 10s 後自動接返（唔會鎖入 OVERRIDE）`);
+  }
 }
 
 function handleParamMessage(m: WsParamMsg): { external: boolean; risingEdge: boolean } {
@@ -1589,26 +2231,30 @@ function handleParamMessage(m: WsParamMsg): { external: boolean; risingEdge: boo
   else { watchdog.markLiveness("echo"); }
 
   let detectResult = { external: false, risingEdge: false };
+  const target = paramIdToTarget.get(m.id);
   if (m.type === "parameter_subscribed") {
     externalDetector.hydrate(m.id, connectedValue(m.value));
   } else if (m.type === "parameter_update") {
-    const target = paramIdToTarget.get(m.id);
     if (target && target.kind === "clip") {
       detectResult = externalDetector.onClipParamUpdate(
         m.id, target.layer, target.col, connectedValue(m.value), performance.now(),
       );
-      if (detectResult.external) {
-        logLine(`偵測到 Arena 外部換片 L${target.layer}C${target.col}`);
-        if (isRecording) {
-          const mapped = physicalToSemantic({ layer: target.layer, col: target.col }, mappingConfig);
-          postWorker({
-            type: "captureExternal",
-            physical: { layer: target.layer, col: target.col },
-            semanticCell: mapped?.cell ?? null,
-            tMs: songNow(),
-            wall: Date.now(),
-          });
-        }
+      if (detectResult.external) noteExternalLaunch("clip", target.layer, target.col);
+    } else if (target && target.kind === "column") {
+      detectResult = externalDetector.onColumnParamUpdate(
+        m.id, target.col, connectedValue(m.value), performance.now(),
+      );
+      if (detectResult.external) noteExternalLaunch("column", 0, target.col);
+    } else if (target && target.kind === "deck") {
+      if (m.value === true || (typeof m.value === "number" && m.value > 0)) {
+        // The deck switched in Arena — pull the fresh composition so the pool, the
+        // subscriptions and the grid follow the new deck.
+        void refreshCompositionFromRest(180);
+      }
+    } else if (target && target.kind === "motor") {
+      if (typeof m.value === "number") {
+        const tookOver = motorController.onExternalParamUpdate(m.id, m.value, performance.now());
+        if (tookOver) refreshMotorValues();
       }
     }
   }
@@ -1619,6 +2265,7 @@ function handleParamMessage(m: WsParamMsg): { external: boolean; risingEdge: boo
 
 // ── WS lifecycle (M2, kept + Safe Attach) ───────────────────────────────────
 function connect() {
+  if (mockMode) return;
   setStatus("wait", retryCount === 0 ? "connecting…" : `reconnecting (attempt ${retryCount + 1})…`);
   watchdog.stop();
   ws = new WebSocket(wsUrl());
@@ -1637,19 +2284,18 @@ function connect() {
       return;
     }
     if (isComposition(m)) {
-      composition = m;
-      arenaRows = m.layers.length || 3;
-      arenaCols = m.columns.length || 3;
-      mappingConfig = ensureLayerRoles(mappingConfig, arenaRows);
-      saveMappingToStorage(mappingConfig);
+      mockMode = false;
       watchdog.markLiveness("state");
       logLine(`STATE: comp="${m.name?.value ?? "?"}" layers=${m.layers.length} columns=${m.columns.length}`);
-      subscribeAll(m);
+      // A fresh composition supersedes any pending REST refresh — no double apply.
+      if (deckRefreshTimer !== null) {
+        window.clearTimeout(deckRefreshTimer);
+        deckRefreshTimer = null;
+      }
+      applyComposition(m);
       watchdog.start();
       setWatchdogBar(`armed (echo 2s / heartbeat 30s / strikes ${watchdog.getState().strikes})`);
       setStatus("ok", `CONNECTED — comp "${m.name?.value}" ${m.layers.length}L×${m.columns.length}C`);
-      updateAttachBadge();
-      buildGridDom();
       return;
     }
   };
@@ -1659,11 +2305,16 @@ function connect() {
   ws.onclose = (e) => {
     logLine(`WS close code=${e.code} reason="${e.reason}"`);
     watchdog.stop();
+    if (mockMode) {
+      logLine("MOCK 模式 — 保留 mock 狀態，唔會被 socket 關閉清走");
+      return;
+    }
     composition = null;
     arenaRows = 3;
     arenaCols = 3;
     live.clear();
     paramIdToTarget.clear();
+    resetSubscriptionState();
     externalDetector.reset();
     updateAttachBadge();
     buildGridDom();
@@ -1708,16 +2359,10 @@ function setMockCompositionForTest(rows: number, cols: number): { rows: number; 
     layers,
     columns,
   };
-  composition = mockComp;
-  arenaRows = safeRows;
-  arenaCols = safeCols;
   live.clear();
   externalDetector.reset();
-  mappingConfig = ensureLayerRoles(mappingConfig, arenaRows);
-  saveMappingToStorage(mappingConfig);
-  subscribeAll(mockComp);
-  updateAttachBadge();
-  buildGridDom();
+  enterMockMode();
+  applyComposition(mockComp);
   setStatus("ok", `MOCK — comp "${mockComp.name?.value}" ${safeRows}L×${safeCols}C`);
   return { rows: arenaRows, cols: arenaCols, paramCount: paramIdToTarget.size };
 }
@@ -1730,8 +2375,206 @@ function simulateExternalLaunch(layer: number, col: number): { ok: boolean; exte
   return { ok: true, id: pid, ...res };
 }
 
+let mockMode = false;
+
+/**
+ * Offline mock mode: the operator (or a QC script) drives a synthetic composition.
+ * The Arena socket must not wipe it on reconnect, so the socket is closed for good
+ * until a real composition arrives.
+ */
+function enterMockMode(): void {
+  mockMode = true;
+  closedByUs = true;
+  try { ws?.close(); } catch { /* noop */ }
+  ws = null;
+  setWatchdogBar("MOCK 模式 — 冇 Arena 連線");
+}
+
+// ── M4.9 test hooks: 6-layer × 256-column multi-deck mock ───────────────────
+const MOCK_CONTENT_COLS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 24, 35, 64, 96, 128, 150, 180, 220];
+const MOCK_ROWS = 6;
+const MOCK_COLS = 256;
+const MOCK_LAYER_NAMES = [
+  "第659期 (1)",
+  "第659期 (1)",
+  "第659期 (1)",
+  "Mirror/VideoWall",
+  "Bakari_DJ_intro_edit_no_voice.mp3",
+  "Lines",
+];
+const MOCK_DECK_NAMES = ["第659期", "Metaballs"];
+
+let mockDeckIndex = 0;
+
+function buildMock6x256(selectedDeck: number): WsComposition {
+  const layers: WsLayer[] = [];
+  for (let r = 1; r <= MOCK_ROWS; r++) {
+    const clips: WsClip[] = [];
+    for (let c = 1; c <= MOCK_COLS; c++) {
+      const clipId = 100_000 + r * 1000 + c;
+      const pid = 200_000 + r * 1000 + c;
+      if (r === 5 && c === 1) {
+        // Audio-only overlay bed — the motor must refuse to touch this layer.
+        clips.push({
+          id: clipId,
+          name: { value: MOCK_LAYER_NAMES[4] },
+          connected: { id: pid, value: "Connected" },
+          audio: {},
+        });
+        continue;
+      }
+      if (r === 5) {
+        // The rest of L5 stays empty so isAudioOnlyLayer() holds for the whole layer.
+        clips.push({ id: clipId, connected: { id: pid, value: "Empty" } });
+        continue;
+      }
+      if (MOCK_CONTENT_COLS.includes(c)) {
+        clips.push({
+          id: clipId,
+          name: { value: selectedDeck === 1 ? "Metaballs" : MOCK_LAYER_NAMES[r - 1] },
+          connected: { id: pid, value: "Connected" },
+        });
+        continue;
+      }
+      clips.push({ id: clipId, connected: { id: pid, value: "Empty" } });
+    }
+    layers.push({
+      id: 3000 + r,
+      name: { value: MOCK_LAYER_NAMES[r - 1] },
+      clips,
+      master: { id: 4000 + r, value: 1 },
+      video: { opacity: { id: 4100 + r, value: 1 } },
+    });
+  }
+
+  const columns: WsColumn[] = [];
+  for (let c = 1; c <= MOCK_COLS; c++) {
+    const content = MOCK_CONTENT_COLS.includes(c);
+    columns.push({
+      id: 1000 + c,
+      name: { value: content ? `列 ${c}` : `Col ${c}` },
+      connected: { id: 2000 + c, value: content ? "Disconnected" : "Empty" },
+    });
+  }
+
+  const decks: WsDeck[] = MOCK_DECK_NAMES.map((name, i) => ({
+    id: 71 + i,
+    name: { value: name },
+    selected: { id: 9001 + i, value: i === selectedDeck },
+  }));
+
+  return {
+    name: { value: `${MOCK_DECK_NAMES[selectedDeck]} 6×256` },
+    layers,
+    columns,
+    decks,
+    video: {
+      effects: [
+        { id: 501, name: "Transform", display_name: "Transform", params: { opacity: { id: 5011, value: 1, min: 0, max: 1 } } },
+        { id: 502, name: "RadialBlur", display_name: "Radial Blur", params: { opacity: { id: 5021, value: 0.8, min: 0, max: 1 } }, bypassed: { id: 5022, value: 0 } },
+        { id: 503, name: "Strobe", display_name: "Strobe", params: { opacity: { id: 5031, value: 0.5, min: 0, max: 1 } }, bypassed: { id: 5032, value: 0 } },
+        { id: 504, name: "Delay RGB", display_name: "Delay RGB", params: { opacity: { id: 5041, value: 0.4, min: 0, max: 1 } } },
+        { id: 505, name: "Hue Rotate", display_name: "Hue Rotate", params: { opacity: { id: 5051, value: 0.6, min: 0, max: 1 } } },
+      ],
+    },
+    dashboard: {
+      "link 1": { id: 6001, value: 0.5, min: 0, max: 1 },
+      "link 2": { id: 6002, value: 0.3, min: 0, max: 1 },
+    },
+  };
+}
+
+function setMock6x256ForTest(): {
+  rows: number; cols: number; activeCols: number; pool: number; decks: number; motorChannels: number;
+} {
+  mockDeckIndex = 0;
+  live.clear();
+  externalDetector.reset();
+  enterMockMode();
+  applyComposition(buildMock6x256(0));
+  setStatus("ok", `MOCK 6×256 — ${MOCK_DECK_NAMES[0]}`);
+  return {
+    rows: arenaRows,
+    cols: arenaCols,
+    activeCols: activeColsCache.length,
+    pool: columnDeckPool.getState().activeCount,
+    decks: composition?.decks?.length ?? 0,
+    motorChannels: motorController.getChannels().length,
+  };
+}
+
+function switchMockDeck(deckIndex: number): { deckIndex: number; deckName: string; activeCols: number } {
+  mockDeckIndex = deckIndex === 1 ? 1 : 0;
+  applyComposition(buildMock6x256(mockDeckIndex));
+  logLine(`MOCK 切疊 → ${MOCK_DECK_NAMES[mockDeckIndex]}`);
+  return {
+    deckIndex: mockDeckIndex,
+    deckName: MOCK_DECK_NAMES[mockDeckIndex],
+    activeCols: activeColsCache.length,
+  };
+}
+
+function simulateColumnExternalLaunch(col: number): {
+  ok: boolean; external?: boolean; risingEdge?: boolean; reason?: string;
+} {
+  const target = composition?.columns?.[col - 1];
+  const pid = target?.connected?.id;
+  if (pid === undefined) return { ok: false, reason: "no-column-param" };
+  const res = handleParamMessage({ type: "parameter_update", id: pid, value: "Connected" });
+  return { ok: true, ...res };
+}
+
+function simulateMotorExternalMove(paramId: number, val: number): { ok: boolean; takeover: boolean } {
+  const tookOver = motorController.onExternalParamUpdate(paramId, val, performance.now());
+  refreshMotorValues();
+  return { ok: true, takeover: tookOver };
+}
+
+function simulateClipping(on: boolean): { clipping: boolean } {
+  clipWarnOverride = on;
+  if (lastContent) {
+    lastContent = { ...lastContent, lowClipping: on, clipFrac: on ? 0.42 : lastContent.clipFrac };
+  }
+  renderC1Strip();
+  return { clipping: clipWarnOverride };
+}
+
+function m49GetState(): Record<string, unknown> {
+  return {
+    triggerMode,
+    pace,
+    masterMode,
+    sparseGrid: showOnlyNonEmptyCols,
+    displayCols: [...displayCols],
+    activeCols: [...activeColsCache],
+    deckPool: columnDeckPool.getState(),
+    deckRanges: JSON.parse(JSON.stringify(deckRanges)) as Record<string, DeckRange>,
+    motor: {
+      armed: motorController.isArmed(),
+      channels: motorController.getChannels().map((c) => ({
+        key: c.key, label: c.label, kind: c.kind, enabled: c.enabled,
+        envelope: c.envelope, safeMax: c.safeMax, currentVal: c.currentVal,
+        isStrobe: c.isStrobe, overridden: c.overriddenUntil > performance.now(),
+      })),
+      writes: lastMotorWritesForTest.slice(-40),
+    },
+    lastPhysicalCol,
+    softGraceUntilMs,
+    clipping: clipWarnOverride ?? (lastContent?.lowClipping ?? false),
+    subscribedIds: [...subscribedIds],
+    clipFrac: lastContent?.clipFrac ?? 0,
+  };
+}
+
 // ── Boot ────────────────────────────────────────────────────────────────────
 async function boot() {
+  // The worker starts with its own defaults; the main frame owns the operator's
+  // persisted choices, so push them before the first sample arrives.
+  postWorker({ type: "setTriggerMode", mode: triggerMode });
+  postWorker({ type: "setPace", pace });
+  saveTriggerMode();
+  savePace();
+  renderMaster();
   if (import.meta.env.DEV) {
     void initDevDiag();
   } else {
@@ -1853,6 +2696,43 @@ async function boot() {
     simulateExternalLaunch,
     setMockCompositionForTest,
     syncManifestToArena,
+  },
+  m49: {
+    setMock6x256ForTest,
+    switchMockDeck,
+    getState: m49GetState,
+    setMotorArmed: (on: boolean) => {
+      motorController.setArmed(on);
+      renderMotorPanel();
+      return motorController.isArmed();
+    },
+    simulateColumnExternalLaunch,
+    simulateMotorExternalMove,
+    simulateClipping,
+    getMotorWrites: () => lastMotorWritesForTest.slice(-100),
+    setPace: (p: PaceMode) => {
+      pace = p;
+      savePace();
+      postWorker({ type: "setPace", pace: p });
+      renderPaceGroup();
+      return pace;
+    },
+    setSparseGrid: (on: boolean) => {
+      showOnlyNonEmptyCols = on;
+      saveSparseGridPref();
+      renderDeckBar();
+      buildGridDom();
+      return showOnlyNonEmptyCols;
+    },
+    setDeckRange: (minCol: number | null, maxCol: number | null) => {
+      const deckId = columnDeckPool.deckId;
+      const key = deckId === null ? "default" : String(deckId);
+      deckRanges = { ...deckRanges, [key]: { minCol, maxCol } };
+      saveDeckRanges();
+      columnDeckPool.setRange({ minCol, maxCol });
+      renderDeckBar();
+      return columnDeckPool.getState().range;
+    },
   },
 };
 

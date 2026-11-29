@@ -276,18 +276,6 @@
       }
       #c1-dot.ready { background: #10b981; }
       #c1-dot.error { background: #ef4444; }
-      #c1-tag {
-        display: none;
-        flex-shrink: 0;
-        font-size: 10px;
-        font-weight: 600;
-        padding: 1px 6px;
-        border-radius: 3px;
-        background: #27272a;
-        color: #a1a1aa;
-        border: 1px solid rgba(255, 255, 255, 0.08);
-      }
-      #c1-tag.active { display: inline-block; }
       #ticker {
         font-size: 12px;
         font-weight: 600;
@@ -410,7 +398,7 @@
         padding: 6px 4px;
         text-align: center;
         background: #1b1c24;
-        border: 2px solid rgba(255, 255, 255, 0.12);
+        border: 1px solid rgba(255, 255, 255, 0.12);
         border-radius: 4px;
         cursor: pointer;
         user-select: none;
@@ -453,6 +441,217 @@
         color: #cbd5e1;
       }
       .err { color: #fca5a5; font-weight: 600; }
+
+      /* M4.9 clip (爆咪削頂) warning — quiet amber card, no glow */
+      #clip-warn {
+        margin-top: 6px;
+        padding: 6px 8px;
+        background: #1b1c24;
+        border: 1px solid rgba(245, 158, 11, 0.32);
+        border-radius: 4px;
+        font-size: 11px;
+        line-height: 1.45;
+        color: #fcd34d;
+      }
+      #clip-warn[hidden] { display: none; }
+
+      /* M4.9 pace toggle (慢 / 中 / 快) */
+      #pace-group { display: inline-flex; align-items: center; gap: 4px; }
+      #pace-group .pace-label { font-size: 11px; color: #94a3b8; margin-right: 2px; }
+      #pace-group button {
+        min-height: 32px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-family: inherit;
+        font-weight: 600;
+        border-radius: 4px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: #1b1c24;
+        color: #cbd5e1;
+        cursor: pointer;
+        transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+      }
+      #pace-group button:hover { background: #262834; color: #f1f5f9; }
+      #pace-group button.active { background: #262a34; border-color: rgba(255, 255, 255, 0.28); color: #f8fafc; }
+
+      /* M4.9 deck bar (疊) */
+      #deck-bar {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        background: #14141a;
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 6px;
+        padding: 8px;
+        margin-bottom: 8px;
+        min-width: 0;
+      }
+      #deck-pills { display: flex; gap: 4px; overflow-x: auto; min-width: 0; padding-bottom: 2px; }
+      .deck-pill {
+        flex: 0 0 auto;
+        min-height: 28px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-family: inherit;
+        font-weight: 600;
+        border-radius: 4px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #1b1c24;
+        color: #cbd5e1;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+      }
+      .deck-pill:hover { background: #262834; color: #f1f5f9; }
+      .deck-pill.active { background: #262a34; border-color: rgba(255, 255, 255, 0.26); color: #f8fafc; }
+      .deck-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+      #deck-bar button {
+        min-height: 28px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-family: inherit;
+        font-weight: 600;
+        border-radius: 4px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: #1b1c24;
+        color: #cbd5e1;
+        cursor: pointer;
+        transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+      }
+      #deck-bar button:hover { background: #262834; color: #f1f5f9; }
+      #deck-bar input[type="number"] {
+        width: 62px;
+        min-height: 28px;
+        padding: 3px 6px;
+        font-family: inherit;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        background: #0e0e13;
+        color: #f1f5f9;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 4px;
+      }
+      .deck-label { font-size: 11px; color: #94a3b8; }
+      .deck-dash { font-size: 11px; color: #64748b; }
+      #deck-pool-info {
+        font-size: 11px;
+        color: #94a3b8;
+        font-variant-numeric: tabular-nums;
+        margin-left: auto;
+      }
+
+      /* M4.9 motor panel (Phase 1) */
+      #motor-panel {
+        background: #14141a;
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 6px;
+        padding: 8px;
+        margin-bottom: 8px;
+        min-width: 0;
+      }
+      #motor-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      #motor-head b { font-size: 12px; color: #e2e8f0; }
+      #motor-summary { font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums; }
+      #motor-head button {
+        min-height: 28px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-family: inherit;
+        font-weight: 600;
+        border-radius: 4px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: #1b1c24;
+        color: #cbd5e1;
+        cursor: pointer;
+        transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+      }
+      #motor-head button:hover { background: #262834; color: #f1f5f9; }
+      #btn-motor-arm.armed { background: #2a1a1a; border-color: rgba(239, 68, 68, 0.50); color: #fecaca; }
+      #motor-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+      #motor-list.collapsed { display: none; }
+      .motor-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 6px;
+        background: #1b1c24;
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 4px;
+        font-size: 11px;
+      }
+      .motor-row input[type="checkbox"] { accent-color: #94a3b8; margin: 0; }
+      .m-name { color: #e2e8f0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
+      .m-chip {
+        font-size: 9px;
+        font-weight: 600;
+        padding: 1px 5px;
+        border-radius: 3px;
+        background: #27272a;
+        color: #a1a1aa;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      .m-chip.strobe { background: #32210f; color: #fcd34d; border-color: rgba(245, 158, 11, 0.28); }
+      .motor-row select {
+        min-height: 26px;
+        padding: 2px 6px;
+        font-family: inherit;
+        font-size: 11px;
+        background: #0e0e13;
+        color: #f1f5f9;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 4px;
+      }
+      .motor-row input[type="range"] { width: 80px; accent-color: #94a3b8; }
+      .m-val { width: 40px; text-align: right; color: #94a3b8; font-variant-numeric: tabular-nums; }
+      .m-bar { width: 56px; height: 4px; background: #0a0a0e; border-radius: 2px; overflow: hidden; }
+      .m-bar > i { display: block; height: 100%; width: 0%; background: #64748b; }
+      .m-take {
+        font-size: 10px;
+        padding: 2px 6px;
+        border-radius: 3px;
+        border: 1px solid rgba(245, 158, 11, 0.30);
+        background: #32210f;
+        color: #fcd34d;
+        cursor: pointer;
+        font-family: inherit;
+      }
+      .m-take[hidden] { display: none; }
+
+      /* M4.9 C1 chip row (Music Gate / BREAKDOWN / HI-HAT / VOCAL / clip) */
+      #c1-tag { display: none; flex-shrink: 0; gap: 4px; align-items: center; }
+      #c1-tag.active { display: inline-flex; }
+      .c1-chip {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 3px;
+        background: #27272a;
+        color: #a1a1aa;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        white-space: nowrap;
+      }
+      .c1-chip.music { background: #14251b; color: #a7f3d0; border-color: rgba(34, 197, 94, 0.28); }
+      .c1-chip.silence { background: #2a2312; color: #fcd34d; border-color: rgba(245, 158, 11, 0.28); }
+      .c1-chip.clip { background: #2a1414; color: #fecaca; border-color: rgba(239, 68, 68, 0.30); }
+
+      /* M4.9 grid notice (empty deck) */
+      #grid-notice {
+        font-size: 11px;
+        color: #94a3b8;
+        padding: 4px 2px 8px 2px;
+        font-variant-numeric: tabular-nums;
+      }
+      #grid-notice[hidden] { display: none; }
+      .col-head { gap: 4px; }
+      .col-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .col-badge {
+        flex: 0 0 auto;
+        font-size: 10px;
+        font-weight: 600;
+        color: #64748b;
+        font-variant-numeric: tabular-nums;
+      }
     </style>
   </head>
   <body>
@@ -481,6 +680,7 @@
             <button id="sys-audio-btn" type="button" title="直接擷取 Resolume / 系統原音（免開 Mic、免開喇叭；彈窗揀整個畫面並剔選分享系統音訊）">系統音訊（Resolume）</button>
           </div>
           <div id="mic-state">mic: idle</div>
+          <div id="clip-warn" hidden></div>
           <div class="band-row"><span class="band-label">HIGH</span><div class="band-bar"><div class="band-fill" id="fill-high"></div></div><span class="band-num" id="num-high">0.000</span></div>
           <div class="band-row"><span class="band-label">MID</span><div class="band-bar"><div class="band-fill" id="fill-mid"></div></div><span class="band-num" id="num-mid">0.000</span></div>
           <div class="band-row"><span class="band-label">LOW</span><div class="band-bar"><div class="band-fill" id="fill-low"></div></div><span class="band-num" id="num-low">0.000</span></div>
@@ -501,9 +701,15 @@
           <div id="master-btns">
             <button id="btn-auto" type="button" class="active-auto">AUTO（還畀自動）</button>
             <button id="btn-hold" type="button">HOLD ⏸（凍結）</button>
-            <button id="btn-tmode" type="button">TRIGGER: CLIP（9 選 1）</button>
+            <button id="btn-tmode" type="button">TRIGGER: COLUMN（全列輪播）</button>
             <button id="btn-export-brain" type="button" title="匯出果蠅腦權重＋示範＋錄製＋映射 JSON">匯出經驗</button>
             <button id="btn-reset-brain" type="button" title="清空果蠅腦學習權重">重置記憶</button>
+            <div id="pace-group" role="group" aria-label="節奏">
+              <span class="pace-label">節奏</span>
+              <button type="button" data-pace="slow">慢</button>
+              <button type="button" data-pace="medium">中</button>
+              <button type="button" data-pace="fast">快</button>
+            </div>
           </div>
           <div id="master-hint">撳九宮格或 Arena 格位 = 觸發 clip＋override（撳 AUTO 還畀自動）。HOLD = panic freeze。</div>
 
@@ -535,6 +741,34 @@
           <div id="perf-line">main-frame sample max —ms · worker compute max —ms · longtasks —</div>
         </div>
 
+        <!-- M4.9 Motor 參數層（Phase 1） -->
+        <div id="motor-panel">
+          <div id="motor-head">
+            <b>MOTOR 參數層（Phase 1）</b>
+            <span id="motor-summary">預設待命 · 已偵測 0 條 · 音軌自動鎖護</span>
+            <button id="btn-motor-arm" type="button">Motor: 關</button>
+            <button id="btn-motor-toggle" type="button" aria-expanded="false">展開</button>
+          </div>
+          <div id="motor-list" class="collapsed"></div>
+        </div>
+
+        <!-- M4.9 Multi-deck (疊) bar -->
+        <div id="deck-bar">
+          <div id="deck-pills" role="group" aria-label="疊"></div>
+          <div class="deck-row">
+            <button id="btn-sync-deck" type="button">↻ 同步疊</button>
+            <button id="btn-sparse-grid" type="button">只顯示有片列</button>
+          </div>
+          <div class="deck-row">
+            <span class="deck-label">列範圍</span>
+            <input id="range-min" type="number" min="1" step="1" aria-label="起始列" />
+            <span class="deck-dash">–</span>
+            <input id="range-max" type="number" min="1" step="1" aria-label="結束列" />
+            <button id="btn-range-all" type="button">全疊</button>
+            <span id="deck-pool-info">輪播池 —</span>
+          </div>
+        </div>
+
         <!-- Phase 1: Semantic-Physical Bind Mode + Scrollable MxN Arena Grid -->
         <div id="bind-bar">
           <button id="btn-bind-mode" type="button">綁定語義槽：關</button>
@@ -553,6 +787,7 @@
         </div>
 
         <div id="grid-wrap">
+          <div id="grid-notice" hidden></div>
           <div id="grid"></div>
         </div>
         <div id="log"></div>

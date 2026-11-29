@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { connectedValue, isParamMsg, isComposition, columnConnectPath, layerClearPath, paramByIdPath } from "../src/protocol.ts";
+import {
+  connectedValue, isParamMsg, isComposition, columnConnectPath, clipConnectPath, layerClearPath, paramByIdPath,
+  deckSelectPath, paramSetMsg, paramSubscribeMsg, paramUnsubscribeMsg,
+} from "../src/protocol.ts";
 
 test("ParamState enum: 'Connected' string is on (M1 lesson: never === true)", () => {
   assert.equal(connectedValue("Connected"), true);
@@ -40,4 +43,22 @@ test("paths match M1-verified forms", () => {
 test("layerClearPath builds position-based layer clear address", () => {
   assert.equal(layerClearPath(1), "/composition/layers/1/clear");
   assert.equal(layerClearPath(5), "/composition/layers/5/clear");
+});
+
+test("M4.9 paths: clip connect is position-based, deck select is by-id", () => {
+  assert.equal(clipConnectPath(2, 7), "/composition/layers/2/clips/7/connect");
+  assert.equal(deckSelectPath(12), "/composition/decks/by-id/12/select");
+});
+
+test("M4.9 param messages: WS JSON envelopes for set / subscribe / unsubscribe", () => {
+  assert.deepEqual(JSON.parse(paramSetMsg(64, 0.5)), {
+    action: "set", parameter: "/parameter/by-id/64", value: 0.5,
+  });
+  assert.deepEqual(JSON.parse(paramSubscribeMsg(64)), {
+    action: "subscribe", parameter: "/parameter/by-id/64",
+  });
+  assert.deepEqual(JSON.parse(paramUnsubscribeMsg(64)), {
+    action: "unsubscribe", parameter: "/parameter/by-id/64",
+  });
+  assert.equal(paramSetMsg(3, "text"), '{"action":"set","parameter":"/parameter/by-id/3","value":"text"}');
 });

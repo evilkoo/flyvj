@@ -12,8 +12,8 @@
 //   { kind:"capture-state", …, session }        — M4.6 REC/session bookkeeping
 //   { kind:"capture-warning" | "train-result" | "train-rollback" } — M4.6 capture feedback
 // Messages in: sample / semantic{frame} / override{cell,denied} / handback / hold / auto /
-//   reset / setTriggerMode / loadWeights / resetWeights / setRecording / captureExternal /
-//   trainCapture / rollbackTrain / clearCapture / loadCapture.
+//   reset / setTriggerMode / setPace / softGrace / loadWeights / resetWeights / setRecording /
+//   captureExternal / trainCapture / rollbackTrain / clearCapture / loadCapture.
 // Pure modules only (detector.ts / decision.ts) so the same math is unit-tested in node.
 
 import { StructureDetector, type DetectorState, type GridCell, type StructureEvent } from "./detector.ts";
@@ -21,7 +21,7 @@ import {
   decideOnEvent, MasterSwitch, MushroomBody, rebalanceBands, BAND_REF_FLOOR, GRID_FLOOR_BALANCED,
   type CellCandidate, type Decision, type TriggerMode,
 } from "./decision.ts";
-import { ContentAnalyzer, type SemanticFrame } from "./content.ts";
+import { ContentAnalyzer, type PaceMode, type SemanticFrame } from "./content.ts";
 import {
   argmaxCellFromTrace, batchTrainMB, sanitizeSession, windowedTrace,
   type CapturePair, type TracePoint,
@@ -33,8 +33,9 @@ const master = new MasterSwitch();
 const mb = new MushroomBody();
 const content = new ContentAnalyzer();
 
-let triggerMode: TriggerMode = "clip";   // M4.5 default: precision 9-choose-1 clip trigger
+let triggerMode: TriggerMode = "column"; // M4.9 default: whole-column launch (deck pool drives the column)
 let lastAutoCell: GridCell | null = null; // anti-repeat bag
+let softGraceUntilMs = -1e9;              // M4.9 人手避讓 window (operator just played by hand)
 let lastHadRaw = false;                   // M4.8: effectiveDensity needs raw bands
 let lastStatePost = -1e9;
 let lastSampleT = 0;
@@ -73,6 +74,8 @@ interface HoldMsg { type: "hold"; tMs: number; }
 interface AutoMsg { type: "auto"; tMs: number; }
 interface ResetMsg { type: "reset"; }
 interface ModeMsg { type: "setTriggerMode"; mode: TriggerMode; }
+interface SetPaceMsg { type: "setPace"; pace: PaceMode; }
+interface SoftGraceMsg { type: "softGrace"; untilMs: number; }
 interface LoadWeightsMsg { type: "loadWeights"; weights: number[]; learnCount: number; }
 interface ResetWeightsMsg { type: "resetWeights"; }
 interface SetRecordingMsg { type: "setRecording"; enabled: boolean; }
@@ -88,6 +91,7 @@ interface RollbackTrainMsg { type: "rollbackTrain"; }
 interface ClearCaptureMsg { type: "clearCapture"; }
 interface LoadCaptureMsg { type: "loadCapture"; pairs: CapturePair[]; }
 type InMsg = SampleMsg | SemanticMsg | OverrideMsg | HandBackMsg | HoldMsg | AutoMsg | ResetMsg | ModeMsg
+  | SetPaceMsg | SoftGraceMsg
   | LoadWeightsMsg | ResetWeightsMsg | SetRecordingMsg | CaptureExternalMsg
   | TrainCaptureMsg | RollbackTrainMsg | ClearCaptureMsg | LoadCaptureMsg;
 
@@ -111,6 +115,14 @@ function dispatchCue(
   );
   if (decision.kind === "trigger" && !master.allowsAuto()) {
     postDecision({ ...decision, kind: "hold", cell: null, layer: null, column: null, reason: `SUPPRESSED (${master.getMode()}) — would be ${decision.reason}` });
+  } else if (decision.kind === "trigger" && tMs < softGraceUntilMs) {
+    // 人手避讓：the operator just played by hand — hold without spending the cooldown or
+    // the anti-repeat bag, so AUTO resumes cleanly when the grace window ends.
+    const leftS = Math.ceil((softGraceUntilMs - tMs) / 1000);
+    postDecision({
+      ...decision, kind: "hold", cell: null, layer: null, column: null,
+      reason: `人手避讓中（剩 ${leftS}s）— 原預選 ${decision.reason}`,
+    });
   } else {
     if (decision.kind === "trigger") {
       lastAutoCell = decision.cell;
@@ -225,6 +237,9 @@ self.onmessage = (e: MessageEvent<InMsg>) => {
       // M4.8: motion tier comes from the RELATIVE density so Col 2/3 unlock on room mics
       // and clean feeds alike (falls back to absolute density in legacy band-only mode).
       const effDensity = m.raw ? content.getEffectiveDensity() : st.density;
+      // M4.9 Music Gate: with raw bands present, section/buildup must wait for music —
+      // post-show talking / dead air must never auto-trigger. Legacy band-only mode passes.
+      const musicBlocked = m.raw !== undefined && !content.isMusicPresent();
       const dropCue = c1SampleCue !== null && c1SampleCue.cueKind === "drop-return" ? c1SampleCue : null;
       const baselineDrop = ev !== null && ev.type === "drop" && content.shouldAllowBaselineDrop(m.raw, st.density, m.tMs);
       if (baselineDrop || dropCue !== null) {
@@ -242,9 +257,9 @@ self.onmessage = (e: MessageEvent<InMsg>) => {
         dispatchCue(c1SampleCue.event, liveBalanced, effDensity, m.tMs, c1SampleCue.cellBias);
       } else if (ev !== null && ev.type === "section") {
         // shared cooldown: never chatter back-to-back with C1 cues
-        if (content.canAutoTrigger(m.tMs, false)) dispatchCue(ev, liveBalanced, effDensity, m.tMs);
+        if (!musicBlocked && content.canAutoTrigger(m.tMs, false)) dispatchCue(ev, liveBalanced, effDensity, m.tMs);
       } else if (ev !== null && ev.type === "buildup") {
-        if (content.canAutoTrigger(m.tMs, false)) {
+        if (!musicBlocked && content.canAutoTrigger(m.tMs, false)) {
           // M4.8: BUILD-UP now TRIGGERS when cooled down — forced into the ACTIVE (Col 3)
           // tier so the riser visibly moves the nine-grid.
           dispatchCue(
@@ -329,6 +344,14 @@ self.onmessage = (e: MessageEvent<InMsg>) => {
       break;
     case "setTriggerMode":
       triggerMode = m.mode;
+      postState(lastSampleT);
+      break;
+    case "setPace":
+      content.setPace(m.pace);
+      postState(lastSampleT);
+      break;
+    case "softGrace":
+      if (Number.isFinite(m.untilMs)) softGraceUntilMs = m.untilMs;
       postState(lastSampleT);
       break;
     case "loadWeights": {
@@ -417,6 +440,7 @@ self.onmessage = (e: MessageEvent<InMsg>) => {
       lastX = null;
       lastKC = null;
       lastAutoCell = null;
+      softGraceUntilMs = -1e9;
       break;
   }
 };

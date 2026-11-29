@@ -59,6 +59,32 @@ export class ExternalLaunchDetector {
     return { external: true, risingEdge: true };
   }
 
+  /**
+   * Column-mode launches: Arena flips the column `connected` param (and every clip's own
+   * connected param). Rising edges are classified with the same self-fire suppression;
+   * callers dedupe column+clip pairs against `selfCols`.
+   */
+  onColumnParamUpdate(
+    paramId: number,
+    col: number,
+    connected: boolean,
+    nowMs: number,
+  ): ExternalDetectEvent {
+    const prev = this.prevConnected.get(paramId) ?? false;
+    this.prevConnected.set(paramId, connected);
+    const risingEdge = !prev && connected;
+    if (!risingEdge) return { external: false, risingEdge: false };
+    const colExp = this.selfCols.get(col) ?? -Infinity;
+    return { external: nowMs > colExp, risingEdge: true };
+  }
+
+  /** Drop tracked state for param ids that are no longer subscribed (diff-unsubscribe). */
+  pruneExcept(validParamIds: ReadonlySet<number>): void {
+    for (const id of [...this.prevConnected.keys()]) {
+      if (!validParamIds.has(id)) this.prevConnected.delete(id);
+    }
+  }
+
   /** Clear all tracked connection states and self-fire suppression windows. */
   reset(): void {
     this.prevConnected.clear();

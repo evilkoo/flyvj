@@ -4,10 +4,13 @@ import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import {
   DIAG_ENDPOINTS,
+  DIAG_EVENTS_FILE,
   DIAG_MAX_AUDIO_BYTES,
+  DIAG_MAX_EVENTS_JSONL_LINES,
   DIAG_MAX_JSONL_LINES,
   DIAG_MAX_META_BYTES,
   decodeDiagMetaHeader,
+  isDiagEventKind,
   isLoopbackAddress,
   trimJsonlContent,
 } from "./src/diag.ts";
@@ -69,13 +72,15 @@ function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | null
 
 function flyvjDiagPlugin(): Plugin {
   const telemetryPath = path.join(DIAG_DIR, "telemetry.jsonl");
+  const eventsPath = path.join(DIAG_DIR, DIAG_EVENTS_FILE);
   const latestPath = path.join(DIAG_DIR, "latest.json");
   let telemetryLines = -1; // counted from disk on first append
+  let eventLines = -1;
 
-  const countJsonlLines = (): number => {
+  const countJsonlLines = (filePath: string): number => {
     try {
       let n = 0;
-      for (const line of fs.readFileSync(telemetryPath, "utf8").split("\n")) {
+      for (const line of fs.readFileSync(filePath, "utf8").split("\n")) {
         if (line.trim().length > 0) n++;
       }
       return n;
@@ -132,10 +137,20 @@ function flyvjDiagPlugin(): Plugin {
     const line = JSON.stringify(payload);
     fs.appendFileSync(telemetryPath, line + "\n", "utf8");
     // countJsonlLines() runs AFTER the append, so it already includes this line
-    telemetryLines = telemetryLines < 0 ? countJsonlLines() : telemetryLines + 1;
+    telemetryLines = telemetryLines < 0 ? countJsonlLines(telemetryPath) : telemetryLines + 1;
     if (telemetryLines > TELEMETRY_PRUNE_LINES) {
       fs.writeFileSync(telemetryPath, trimJsonlContent(fs.readFileSync(telemetryPath, "utf8"), DIAG_MAX_JSONL_LINES), "utf8");
       telemetryLines = DIAG_MAX_JSONL_LINES;
+    }
+    // M4.9: decisions / arena-exec outlive the rolling tick window in events.jsonl so the
+    // post-show audit still sees every trigger after the ticks have been pruned.
+    if (isDiagEventKind((payload as { kind?: unknown }).kind)) {
+      fs.appendFileSync(eventsPath, line + "\n", "utf8");
+      eventLines = eventLines < 0 ? countJsonlLines(eventsPath) : eventLines + 1;
+      if (eventLines > DIAG_MAX_EVENTS_JSONL_LINES) {
+        fs.writeFileSync(eventsPath, trimJsonlContent(fs.readFileSync(eventsPath, "utf8"), DIAG_MAX_EVENTS_JSONL_LINES), "utf8");
+        eventLines = DIAG_MAX_EVENTS_JSONL_LINES;
+      }
     }
     if ((payload as { kind?: unknown }).kind === "tick") {
       const tmp = latestPath + ".tmp";
@@ -235,7 +250,7 @@ function flyvjDiagPlugin(): Plugin {
         }
         if (req.method === "GET" && url === DIAG_ENDPOINTS.status) {
           fs.mkdirSync(DIAG_DIR, { recursive: true });
-          respondJson(res, 200, { ok: true, devDiag: true, dir: DIAG_DIR });
+          respondJson(res, 200, { ok: true, devDiag: true, dir: DIAG_DIR, eventsPath });
           return;
         }
         if (req.method === "POST" && url === DIAG_ENDPOINTS.telemetry) {

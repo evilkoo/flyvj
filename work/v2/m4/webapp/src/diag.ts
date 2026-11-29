@@ -16,8 +16,16 @@ export const DIAG_ENDPOINTS = {
 export const DIAG_MAX_AUDIO_BYTES = 50 * 1024 * 1024;
 export const DIAG_MAX_META_BYTES = 8 * 1024 * 1024;
 export const DIAG_MAX_JSONL_LINES = 2000;
+/** Decision / arena-exec events go to their own long-lived file (M4.9 outcome audit). */
+export const DIAG_MAX_EVENTS_JSONL_LINES = 50_000;
+export const DIAG_EVENTS_FILE = "events.jsonl";
 export const DIAG_AUDIO_MAX_MS = 300_000;
 export const DIAG_MAX_BAND_SAMPLES = 25_000;
+
+/** True for the payload kinds mirrored into events.jsonl (not the 100ms tick stream). */
+export function isDiagEventKind(kind: unknown): boolean {
+  return kind === "decision" || kind === "arena-exec";
+}
 
 export interface DiagTickEvent {
   kind: "tick";
