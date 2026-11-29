@@ -21,7 +21,7 @@ import {
   ColumnDeckPool, DECK_RANGES_STORAGE_KEY, sanitizeDeckRanges,
   type DeckRange, type SubTarget,
 } from "./src/deck-pool.ts";
-import { MotorController, MOTOR_STORAGE_KEY, discoverMotorParams, type MotorChannel, type MotorEnvelopeKind } from "./src/motor.ts";
+import { MotorController, MOTOR_STORAGE_KEY, discoverMotorParams, formatLayerName, type MotorChannel, type MotorEnvelopeKind } from "./src/motor.ts";
 import { Watchdog } from "./src/watchdog.ts";
 import { startMicPipeline, startSystemAudioPipeline, stopMicPipeline, BandSampler, type AudioPipeline } from "./src/audio.ts";
 import { bandEnergies as bandEnergiesRaw, FFT_SIZE } from "./src/dsp.ts";
@@ -1777,7 +1777,10 @@ function buildGridDom(): void {
   // Stack top-down (r = arenaRows down to 1, matching Resolume's layer visual order)
   for (let r = arenaRows; r >= 1; r--) {
     const layer = composition?.layers?.[r - 1];
-    const layerName = layer?.name?.value?.trim() || (r <= ENERGIES.length ? `${ENERGIES[r - 1]} (L${r})` : `L${r}`);
+    const rawLayerName = layer?.name?.value?.trim() ?? "";
+    const layerName = rawLayerName
+      ? formatLayerName(rawLayerName, r)
+      : (r <= ENERGIES.length ? `${ENERGIES[r - 1]} (L${r})` : `L${r}`);
     const role = getLayerRole(mappingConfig, r);
 
     const rowHead = document.createElement("div");
@@ -2186,6 +2189,12 @@ async function refreshCompositionFromRest(delayMs = 0): Promise<void> {
     logLine("composition refreshed from REST");
   } catch (err) {
     logLine(`composition refresh FAILED: ${(err as Error).message}`, true);
+    if (!mockMode && ws !== null) {
+      logLine("REST 同步失敗，改用 Arena WS 重連讀取最新參數…");
+      forceReconnect();
+    } else {
+      motorSummaryEl.textContent = "同步失敗 — 未連上 Arena 或本機伺服器";
+    }
   } finally {
     deckRefreshInFlight = false;
   }
@@ -2459,7 +2468,24 @@ function buildMock6x256(selectedDeck: number): WsComposition {
       name: { value: MOCK_LAYER_NAMES[r - 1] },
       clips,
       master: { id: 4000 + r, value: 1 },
-      video: { opacity: { id: 4100 + r, value: 1 } },
+      video: {
+        opacity: { id: 4100 + r, value: 1 },
+        ...(r === 2 ? {
+          effects: [{
+            id: 590,
+            name: "Strobe",
+            display_name: "Strobe",
+            bypassed: { id: 5902, value: false },
+            params: { Opacity: { id: 5901, value: 1, min: 0, max: 1 } },
+          }],
+        } : {}),
+      },
+      ...(r === 2 ? {
+        dashboard: {
+          "Link 1": { id: 6901, value: 0.5, min: 0, max: 1, view: { alternative_name: "Frequency" } },
+          "Link 2": { id: 6902, value: 0, min: 0, max: 1 },
+        },
+      } : {}),
     });
   }
 

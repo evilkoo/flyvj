@@ -28,10 +28,14 @@ export interface WsDeck {
   closed?: boolean;
 }
 
-/** ParamState plus the optional numeric min/max Arena reports for dashboard/link params. */
+/**
+ * ParamState plus the optional numeric min/max Arena reports for dashboard/link params,
+ * and the operator-facing alias Arena exposes under `view.alternative_name`.
+ */
 export interface WsParamRange extends ParamState {
   min?: number;
   max?: number;
+  view?: { alternative_name?: string; suffix?: string; control_type?: string };
 }
 
 /** Composition / layer video effect with its parameter dictionary. */
@@ -49,6 +53,7 @@ export interface WsLayer {
   clips: WsClip[];
   master?: ParamState;
   video?: { opacity?: ParamState; effects?: WsEffect[] };
+  dashboard?: Record<string, WsParamRange>;
 }
 
 export interface WsColumn {
@@ -63,7 +68,7 @@ export interface WsComposition {
   columns: WsColumn[];
   decks?: WsDeck[];
   video?: { effects?: WsEffect[] };
-  dashboard?: Record<string, ParamState & { min?: number; max?: number }>;
+  dashboard?: Record<string, WsParamRange>;
 }
 
 export interface WsParamMsg {

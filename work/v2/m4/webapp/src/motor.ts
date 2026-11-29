@@ -143,10 +143,23 @@ function suggestEnvelope(name: string): MotorEnvelopeKind {
 }
 
 /**
+ * Display name for a layer: Resolume writes names like `圖層 #` / `Layer #` where `#`
+ * is the 1-based layer number. Empty names fall back to `Layer N`.
+ */
+export function formatLayerName(rawName: string | undefined, layerNum: number): string {
+  const trimmed = (rawName ?? "").trim();
+  if (trimmed.length === 0) return `Layer ${layerNum}`;
+  return trimmed.replaceAll("#", String(layerNum));
+}
+
+/**
  * Discover motorisable params in a composition:
  * - fader on every non-audio overlay layer (`master` id, else `video.opacity` id)
  * - composition effect opacities (Transform skipped; Strobe capped at 0.65 / drop-punch)
- * - dashboard Link 1..8 knobs with numeric id + value
+ * - layer effect opacities on every non-audio, non-ignored layer (exclusive included:
+ *   operators put Strobe/FX on Layers 1-3 too)
+ * - composition / layer dashboard Link 1..8 knobs (layer links need an operator alias
+ *   or a non-zero value, so unassigned slots stay out of the cockpit)
  * Every channel starts disabled so nothing moves until the operator opts in.
  */
 export function discoverMotorParams(comp: WsComposition, mapping: MappingConfig): MotorChannel[] {
@@ -166,7 +179,7 @@ export function discoverMotorParams(comp: WsComposition, mapping: MappingConfig)
     push(makeChannel({
       key: `layer-${i + 1}`,
       id: paramId,
-      label: layer.name?.value ?? `Layer ${i + 1}`,
+      label: formatLayerName(layer.name?.value, i + 1),
       kind: "layer-fader",
       envelope: "energy",
     }));
@@ -191,6 +204,29 @@ export function discoverMotorParams(comp: WsComposition, mapping: MappingConfig)
     }));
   }
 
+  comp.layers.forEach((layer, i) => {
+    const lNum = i + 1;
+    if (isAudioOnlyLayer(layer) || getLayerRole(mapping, lNum) === "ignore") return;
+    for (const fx of layer.video?.effects ?? []) {
+      const name = effectName(fx);
+      if (/transform/i.test(name)) continue;
+      const paramId = opacityParamId(fx);
+      if (typeof paramId !== "number") continue;
+      const isStrobe = /strobe/i.test(name);
+      push(makeChannel({
+        key: "layer-" + lNum + "-fx-" + (name || paramId),
+        id: paramId,
+        ...(typeof fx.bypassed?.id === "number" ? { bypassId: fx.bypassed.id } : {}),
+        label: "L" + lNum + " · " + (name || "Effect " + paramId),
+        kind: "effect-opacity",
+        safeMin: 0,
+        safeMax: isStrobe ? STROBE_SAFE_MAX : 0.70,
+        envelope: isStrobe ? "drop-punch" : suggestEnvelope(name),
+        isStrobe,
+      }));
+    }
+  });
+
   for (const [rawKey, param] of Object.entries(comp.dashboard ?? {})) {
     const m = /^link\s*([1-8])$/i.exec(rawKey.trim());
     if (!m) continue;
@@ -198,19 +234,52 @@ export function discoverMotorParams(comp: WsComposition, mapping: MappingConfig)
     const min = typeof param.min === "number" ? param.min : 0;
     const max = typeof param.max === "number" ? param.max : 1;
     const n = Number(m[1]);
+    const alt = param.view?.alternative_name?.trim() ?? "";
+    const isStrobe = /strobe/i.test(alt);
     push(makeChannel({
       key: `link${n}`,
       id: param.id,
-      label: `Link ${n}`,
+      label: alt ? "Link " + n + " (" + alt + ")" : "Link " + n,
       kind: "dashboard",
       min,
       max,
       safeMin: min,
-      safeMax: Math.min(max, 0.75),
-      envelope: "off",
+      safeMax: isStrobe ? Math.min(max, STROBE_SAFE_MAX) : Math.min(max, 0.75),
+      envelope: isStrobe ? "drop-punch" : "off",
+      isStrobe,
       currentVal: param.value,
     }));
   }
+
+  comp.layers.forEach((layer, i) => {
+    const lNum = i + 1;
+    if (isAudioOnlyLayer(layer) || getLayerRole(mapping, lNum) === "ignore") return;
+    for (const [rawKey, param] of Object.entries(layer.dashboard ?? {})) {
+      const m = /^link\s*([1-8])$/i.exec(rawKey.trim());
+      if (!m) continue;
+      if (typeof param.id !== "number" || typeof param.value !== "number") continue;
+      const n = Number(m[1]);
+      const min = typeof param.min === "number" ? param.min : 0;
+      const max = typeof param.max === "number" ? param.max : 1;
+      const alt = param.view?.alternative_name?.trim() ?? "";
+      // Unassigned layer links (value parked at min, no operator alias) stay out of the cockpit.
+      if (!(alt.length > 0 || Math.abs(param.value - min) > 0.001)) continue;
+      const isStrobe = /strobe/i.test(alt);
+      push(makeChannel({
+        key: "layer-" + lNum + "-link" + n,
+        id: param.id,
+        label: alt ? "L" + lNum + " Link " + n + " (" + alt + ")" : "L" + lNum + " Link " + n,
+        kind: "dashboard",
+        min,
+        max,
+        safeMin: min,
+        safeMax: isStrobe ? Math.min(max, STROBE_SAFE_MAX) : Math.min(max, 0.75),
+        envelope: isStrobe ? "drop-punch" : "off",
+        isStrobe,
+        currentVal: param.value,
+      }));
+    }
+  });
 
   return out;
 }

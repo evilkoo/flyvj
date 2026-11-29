@@ -13,6 +13,7 @@ import {
   STROBE_MAX_MS,
   TAKEOVER_PAUSE_MS,
   discoverMotorParams,
+  formatLayerName,
   isAudioOnlyLayer,
   type MotorChannel,
   type MotorTickInput,
@@ -238,4 +239,146 @@ test("exportPrefs / applyPrefs round-trip only known keys and valid values", () 
 
   c2.applyPrefs({ channels: [{ key: "nope", enabled: true }, { key: "link1", enabled: "yes" }, null] });
   assert.equal(c2.getChannels().find((ch) => ch.key === "link1")?.enabled, false, "invalid enabled ignored");
+});
+
+// ── M4.9.3 layer-level discovery ─────────────────────────────────────────────
+
+test("formatLayerName: `#` becomes the layer number, custom names pass through, empty falls back", () => {
+  assert.equal(formatLayerName("圖層 #", 2), "圖層 2");
+  assert.equal(formatLayerName("Layer #", 4), "Layer 4");
+  assert.equal(formatLayerName("Mirror", 6), "Mirror");
+  assert.equal(formatLayerName(undefined, 3), "Layer 3");
+  assert.equal(formatLayerName("  ", 5), "Layer 5");
+  assert.equal(formatLayerName(" 圖層 # ", 7), "圖層 7");
+});
+
+/** Layer FX/dashboard fixture: Strobe+Reveal on exclusive L2, Transform skipped, `.mp3` bed L5
+ *  and ignore-role L6 filtered, plus an overlay fader literally named `圖層 #`. */
+function layerFxComp(): WsComposition {
+  return {
+    name: { value: "layer-fx" },
+    layers: [
+      {
+        id: 1,
+        name: { value: "A" },
+        clips: [clip(201, "a.mp4")],
+        master: { id: 501, value: 1 },
+        video: { effects: [{ name: "Transform", params: { Opacity: { id: 991, value: 0 } } }] },
+      },
+      {
+        id: 2,
+        name: { value: "B" },
+        clips: [clip(202, "b.mp4")],
+        master: { id: 502, value: 1 },
+        video: {
+          effects: [
+            { name: "Strobe", bypassed: { id: 592, value: false }, params: { Opacity: { id: 591, value: 1 } } },
+            { name: "Reveal", params: { opacity: { id: 593, value: 1 } } },
+            { name: "Transform", params: { Opacity: { id: 594, value: 1 } } },
+          ],
+        },
+        dashboard: {
+          "Link 1": { id: 6901, value: 0.5, min: 0, max: 1, view: { alternative_name: "Frequency" } },
+          "Link 2": { id: 6902, value: 0.25, min: 0, max: 1 },
+          "Link 3": { id: 6903, value: 0, min: 0, max: 1 },
+          "Link 8": { id: 6908, value: 0, min: 0, max: 1 },
+        },
+      },
+      { id: 3, name: { value: "C" }, clips: [] },
+      { id: 4, name: { value: "圖層 #" }, clips: [], master: { id: 504, value: 1 } },
+      {
+        id: 5,
+        name: { value: "Bed" },
+        clips: [clip(205, "bed.mp3")],
+        video: { effects: [{ name: "Strobe", params: { Opacity: { id: 595, value: 1 } } }] },
+        dashboard: { "Link 1": { id: 6951, value: 0.5, min: 0, max: 1 } },
+      },
+      {
+        id: 6,
+        name: { value: "Ignored" },
+        clips: [clip(206, "v.mp4")],
+        video: { effects: [{ name: "Strobe", params: { Opacity: { id: 596, value: 1 } } }] },
+        dashboard: { "Link 1": { id: 6961, value: 0.5, min: 0, max: 1 } },
+      },
+    ],
+    columns: [{ id: 1 }],
+  };
+}
+
+/** Default 6-layer roles plus L6 flipped to `ignore`. */
+function roleMapping(): ReturnType<typeof createDefaultMapping> {
+  const m = createDefaultMapping(6, 3);
+  m.layerRoles[6] = "ignore";
+  return m;
+}
+
+test("layer video.effects: exclusive L2 Strobe/Reveal discovered, Transform/audio-bed/ignore skipped", () => {
+  const channels = discoverMotorParams(layerFxComp(), roleMapping());
+
+  const strobe = channels.find((c) => c.key === "layer-2-fx-Strobe") as MotorChannel;
+  assert.ok(strobe, "exclusive layer effects are discovered (no overlay-only filter)");
+  assert.equal(strobe.label, "L2 · Strobe");
+  assert.equal(strobe.kind, "effect-opacity");
+  assert.equal(strobe.id, 591);
+  assert.equal(strobe.bypassId, 592);
+  assert.equal(strobe.isStrobe, true);
+  assert.equal(strobe.safeMax, 0.65);
+  assert.equal(strobe.envelope, "drop-punch");
+
+  const reveal = channels.find((c) => c.key === "layer-2-fx-Reveal") as MotorChannel;
+  assert.ok(reveal);
+  assert.equal(reveal.label, "L2 · Reveal");
+  assert.equal(reveal.id, 593);
+  assert.equal(reveal.isStrobe, false);
+  assert.equal(reveal.safeMax, 0.7);
+  assert.equal(reveal.envelope, "energy");
+
+  assert.ok(!channels.some((c) => c.id === 991 || c.id === 594), "Transform skipped per layer");
+  assert.ok(!channels.some((c) => c.key.startsWith("layer-5-fx-")), "audio-only `.mp3` layer skipped");
+  assert.ok(!channels.some((c) => c.key.startsWith("layer-6-fx-")), "ignore-role layer skipped");
+  assert.equal(
+    channels.find((c) => c.key === "layer-4")?.label,
+    "圖層 4",
+    "overlay fader label formats `#` via formatLayerName",
+  );
+});
+
+test("layer dashboard: bound + non-zero links discovered, unassigned links and skipped layers filtered", () => {
+  const channels = discoverMotorParams(layerFxComp(), roleMapping());
+
+  const link1 = channels.find((c) => c.key === "layer-2-link1") as MotorChannel;
+  assert.ok(link1, "aliased link discovered even though it also has a non-zero value");
+  assert.equal(link1.label, "L2 Link 1 (Frequency)");
+  assert.equal(link1.kind, "dashboard");
+  assert.equal(link1.id, 6901);
+  assert.equal(link1.safeMin, 0);
+  assert.equal(link1.safeMax, 0.75);
+  assert.equal(link1.envelope, "off");
+  assert.equal(link1.isStrobe, false);
+  assert.equal(link1.currentVal, 0.5);
+
+  const link2 = channels.find((c) => c.key === "layer-2-link2") as MotorChannel;
+  assert.equal(link2?.label, "L2 Link 2", "non-zero unaliased link keeps the plain label");
+  assert.equal(link2?.currentVal, 0.25);
+
+  assert.equal(channels.find((c) => c.key === "layer-2-link3"), undefined, "value 0 / no alias filtered");
+  assert.equal(channels.find((c) => c.key === "layer-2-link8"), undefined);
+  assert.ok(!channels.some((c) => c.key.startsWith("layer-5-link")), "audio-only layer links skipped");
+  assert.ok(!channels.some((c) => c.key.startsWith("layer-6-link")), "ignore-role layer links skipped");
+});
+
+test("composition dashboard: view.alternative_name `Strobe` caps safeMax and picks drop-punch", () => {
+  const comp: WsComposition = {
+    layers: [],
+    columns: [{ id: 1 }],
+    dashboard: {
+      "Link 1": { id: 7001, value: 0.4, min: 0, max: 1, view: { alternative_name: "Strobe" } },
+    },
+  };
+  const [ch] = discoverMotorParams(comp, createDefaultMapping(0, 1));
+  assert.equal(ch.key, "link1");
+  assert.equal(ch.label, "Link 1 (Strobe)");
+  assert.equal(ch.isStrobe, true);
+  assert.ok(ch.safeMax <= 0.65, `strobe dashboard safeMax capped (${ch.safeMax})`);
+  assert.equal(ch.envelope, "drop-punch");
 });
